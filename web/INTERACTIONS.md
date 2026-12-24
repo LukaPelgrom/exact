@@ -52,7 +52,7 @@ Omit `disablepictureinpicture` to allow a request. Set it to `true` to ask the b
 
 A person can type, tick a checkbox or press a button before a page's script runs. By default, Exact records early input on admitted pages and delivers it once the script runs. When an admitted page has a `press` or `submit` and its script is part of the page, edits and actions are delivered in order, and an action sees the values the controls showed at the time. Other pages still build and work, but Exact usually skips early presses and leaves controls alone until the script runs.
 
-Some release pages load their script later: from `regions/` on first interaction, or with `<script defer>`, which four or more pages can share. These pages keep button presses and `submit` events once their markup has arrived, even when they are not admitted, and replay them when the script runs. A replayed action can read a field's latest value instead of the value at the time of the press.
+Some release pages load their script later: from `regions/` on first interaction, or with `<script defer>`, which four or more pages can share. These pages keep button presses and `submit` events once their markup has arrived, even when they are not admitted, and replay them when the script runs. A replayed press also opens the popover or dialog that its button names. A replayed action can read a field's latest value instead of the value at the time of the press.
 
 For example, if a field contains `a` when you press Save and `ab` when the script runs, Save can read `ab`. If Save clears the field, the next replayed action can read an empty string. Exact skips a replayed press if the button has been removed, disabled or made inert.
 

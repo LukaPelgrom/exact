@@ -108,7 +108,7 @@ On macOS, Linux and Windows, use fixed options and bind a value that matches one
 
 ### State-bound attributes on the web
 
-From state, the web host updates text, a control's `value` or `checked`, an image's source, `aria-invalid` and `aria-pressed`. On a page without routes, data or an `if` on state, whose actions take at most one value and only assign text, numbers or booleans, `exact check web` refuses `disabled`, `aria-selected` or `aria-checked` bound to state, such as `disabled=(count >= 3)` (`web.static-required`). iOS, Android, macOS and Linux accept them, and every host accepts a literal, such as `disabled=true`.
+From state, the web host updates text, a control's `value` or `checked`, an image's source, `aria-invalid` and `aria-pressed`. A page gets the smallest script that it needs, and the smallest one of all cannot change `disabled`, `aria-selected` or `aria-checked`. On a page with that script, such as a counter with two buttons, `exact check web` refuses them bound to state, as in `disabled=(count >= 3)` (`web.static-required`). A page that loads data while it runs or has an `if` on state that changes has a larger script and accepts them. iOS, Android, macOS and Linux accept them, and every host accepts a literal, such as `disabled=true`.
 
 For [routed tabs](navigation.md#tabs), the web accepts `aria-selected=(nav.tab == "mail")` directly.
 

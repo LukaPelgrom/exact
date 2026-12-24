@@ -19,6 +19,7 @@ struct Checked<'a> {
     seen: KeyTable<Option<Operand>>,
     pending: Vec<Body>,
     calls: bool,
+    mode: Expression,
     scope: Option<&'a DisplayScope<'a>>,
 }
 
@@ -46,11 +47,13 @@ fn choice<const COMPONENTS: bool, const SELECT: u32, const FILTER: bool, const R
     b: &BindingsRow,
     scope: Option<&DisplayScope<'_>>,
     calls: bool,
+    mode: Expression,
 ) -> Option<Kind> {
     let check = result::<COMPONENTS, SELECT, FILTER, ROWS>;
     let mut checked = Checked {
         scope,
         calls,
+        mode,
         seen: KeyTable::default(),
         pending: Vec::new(),
     };
@@ -108,7 +111,7 @@ pub(crate) fn boolean_choice<const COMPONENTS: bool>(
     arm: Option<ArmsId>,
     b: &BindingsRow,
 ) -> bool {
-    choice::<COMPONENTS, 0, false, 1>(p, arm, b, None, false) == Some(Bool)
+    choice::<COMPONENTS, 0, false, 1>(p, arm, b, None, false, Expression::Guard) == Some(Bool)
 }
 
 pub(crate) fn filter_choice<const COMPONENTS: bool, const ROWS: u8>(
@@ -117,7 +120,7 @@ pub(crate) fn filter_choice<const COMPONENTS: bool, const ROWS: u8>(
     b: &BindingsRow,
 ) -> bool {
     let check = choice::<COMPONENTS, { crate::GUARD_CALLS }, true, ROWS>;
-    check(scope.plan, arm, b, Some(scope), true) == Some(String)
+    check(scope.plan, arm, b, Some(scope), true, Expression::Guard) == Some(String)
 }
 
 #[cfg(not(exact_core_no_std))]
@@ -126,11 +129,18 @@ pub(crate) fn scalar_choice<const SELECT: u32>(
     arm: Option<ArmsId>,
     b: &BindingsRow,
     calls: bool,
+    degrees: bool,
 ) -> bool {
-    matches!(
-        choice::<true, SELECT, false, 1>(p, arm, b, None, calls),
-        Some(Kind::Number | String)
-    )
+    let mode = if degrees {
+        Expression::Arithmetic
+    } else {
+        Expression::Guard
+    };
+    match choice::<true, SELECT, false, 1>(p, arm, b, None, calls, mode) {
+        Some(Kind::Number) => true,
+        Some(String) => !degrees,
+        _ => false,
+    }
 }
 
 // The domain walk bounds the returned values. Check the stack on every path
@@ -169,7 +179,7 @@ fn result<const COMPONENTS: bool, const SELECT: u32, const FILTER: bool, const R
     let code = plan.code_at(b.expr);
     let producer = || computed() && !guard;
     let mode = if !FILTER {
-        Expression::Guard
+        checked.mode
     } else if producer() {
         Expression::Producer
     } else if let Some(mode) = resume.as_deref().and_then(Resume::mode) {

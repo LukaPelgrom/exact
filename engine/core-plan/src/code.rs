@@ -735,6 +735,10 @@ mod domain {
             }
             return values.into_iter().try_for_each(add);
         };
+        // A persisted angle need not be one of the values written by an action.
+        if crate::paint::rotates(b) {
+            return None;
+        }
         let row = p.slot(slot);
         if Some(slot) == p.router || row.owner.is_some() || (strict_slots && host_supplied(p, slot))
         {

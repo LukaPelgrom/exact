@@ -26,6 +26,8 @@ mod support;
 mod updates;
 #[path = "table/vectors.rs"]
 mod vectors;
+#[path = "table/video.rs"]
+mod video;
 #[cfg(unix)]
 #[path = "table/web_tests.rs"]
 mod web_tests;

@@ -49,7 +49,6 @@ impl LayoutJob {
             retired,
             reclaim_next,
             accepted,
-            last_layout_used_cold: _, // Non-owning hint for lazy cache seeding from accepted.
             cancellations: _,
             shaping,
             shaper: _, // Session-local host shaper; holds no transactional tree state.

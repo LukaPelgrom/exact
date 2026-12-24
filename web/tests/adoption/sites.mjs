@@ -92,7 +92,7 @@ export function publications(shapes, referencePublisher) {
       }
     }
   } catch (error) { rmSync(work, {recursive:true}); throw error; }
-  return {dirs, close: () => rmSync(work, {recursive:true})};
+  return {dirs, publisher, close: () => rmSync(work, {recursive:true})};
 }
 
 export function regionScripts(dir, mutate) {

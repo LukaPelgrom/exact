@@ -996,13 +996,8 @@ impl SolverFrame for Columns {
         match self.phase {
             Phase::FitButton => {
                 if let Some(Ok(FrameAnswer::Intrinsic(sizes))) = ctx.child {
-                    let Available::Definite(offer) = self.space.available[0] else {
-                        unreachable!()
-                    };
-                    self.space.fixed[0] = Some((
-                        sizes.max_content.min(offer).max(sizes.min_content),
-                        Definite(true),
-                    ));
+                    let width = sizes.fit(self.space.available[0]);
+                    self.space.fixed[0] = Some((width, Definite(true)));
                     self.phase = Phase::Start;
                     FrameStep::Continue
                 } else {

@@ -220,6 +220,10 @@ impl BranchState {
             Expr::Number(n, _) => Ok(SymVal::Int(LinForm(BTreeMap::new(), *n as i128))),
             Expr::Bool(b, _) => Ok(SymVal::Bool(None, *b)),
             Expr::Str(s, _) => Ok(SymVal::Sym(format!("str::{s}"))),
+            // A tag says nothing of a payload: two values of one variant may differ.
+            Expr::EnumVariant { args, .. } if !args.is_empty() => {
+                Err("an enum value with a payload".into())
+            }
             Expr::EnumVariant {
                 enum_name, variant, ..
             } => Ok(SymVal::Sym(format!("tag::{enum_name}::{variant}"))),

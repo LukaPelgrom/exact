@@ -214,18 +214,8 @@ pub fn mul_div(
     narrow(result)
 }
 /// The percentage is a fraction of the basis (1.0 means 100%).
-pub fn resolve_percent(
-    basis: LayoutUnit,
-    percent: f32,
-    rounding: Rounding,
-) -> Result<LayoutUnit, UnitDiagnostic> {
-    LayoutUnit::from_f64(percent_px(basis, percent), rounding)
-}
 pub fn percent_px(basis: LayoutUnit, fraction: f32) -> f64 {
     basis.to_f64() * f64::from(fraction)
-}
-pub fn eval_calc_f64(val: f64, rounding: Rounding) -> Result<LayoutUnit, UnitDiagnostic> {
-    LayoutUnit::from_f64(val, rounding)
 }
 
 fn snapped(raw: i128, num: i64, den: i64) -> i128 {

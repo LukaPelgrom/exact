@@ -97,6 +97,9 @@ pub struct MacosAppConfig {
     pub accessory: bool,
     #[serde(default)]
     pub store: bool,
+    /// Bundle the stdio helper for a store that serves local MCP sessions.
+    #[serde(default)]
+    pub mcp_relay: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_package: Option<String>,
     /// Allow the engine worker when the release plan supports it.
@@ -229,6 +232,7 @@ impl MacosAppConfig {
             ("/prewarmReader", &mut config.prewarm_reader),
             ("/workerEngine", &mut config.worker_engine),
             ("/store", &mut config.store),
+            ("/mcpRelay", &mut config.mcp_relay),
             ("/window/keepRunning", &mut config.window.keep_running),
             ("/window/compactToolbar", &mut config.window.compact_toolbar),
         ] {
@@ -273,6 +277,7 @@ impl MacosAppConfig {
             window: DEFAULT_WINDOW,
             accessory: false,
             store: false,
+            mcp_relay: false,
             rust_package: None,
             store_sources: Vec::new(),
             launch: Vec::new(),
@@ -298,6 +303,10 @@ impl MacosAppConfig {
             "invalid CFBundleIdentifier `{}`; use ASCII letters, digits, `.`, `-`, or `_`",
             self.bundle_id);
         launch::validate(&self.launch)?;
+        reject_if!(self.mcp_relay && !self.store =>
+            "host.macos.mcpRelay requires host.macos.store. Supply a store.rs that opens LocalMcp or remove mcpRelay.");
+        reject_if!(self.mcp_relay && matches!(self.bundle_id.as_str(), "." | "..") =>
+            "Set an app.id that names a private directory for host.macos.mcpRelay.");
         let mut seen = std::collections::BTreeSet::new();
         for name in &self.store_sources {
             reject_if!(!self.store

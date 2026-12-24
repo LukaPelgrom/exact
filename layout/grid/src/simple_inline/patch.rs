@@ -412,8 +412,8 @@ pub(super) fn try_patch_prev_grid(
     let mut dirty_buf = [0usize; MAX_DIRTY];
     let mut dirty_len = 0usize;
     for (i, &ch) in kids.iter().enumerate() {
-        let p = list.get(i)?;
-        if !cold.stands(ctx, ch, p.fragment, laid_out) {
+        let (placed, _) = ctx.arena.prev_child_at(pf, i, ch)?;
+        if !cold.stands(ctx, ch, placed, laid_out) {
             if dirty_len == MAX_DIRTY {
                 return None;
             }

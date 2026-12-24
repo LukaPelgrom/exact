@@ -151,3 +151,41 @@ fn an_edit_shows_after_a_turn_laid_out_twice() {
         ],
     );
 }
+
+/// In the first layout the fast path finds content widths for the outer row, then has the
+/// general solver lay out the block with the table. The rows in its cells find more. None of
+/// them may answer a later turn.
+#[test]
+fn an_edit_shows_beside_and_inside_a_table_in_a_row() {
+    // Its base size is its max-content width.
+    let label = |words| {
+        let mut label = flex(FlexDirection::Row);
+        label.min_size[0] = px(0.);
+        label.flex_grow = 1.;
+        node(label, vec![text(style(Display::Block), words)])
+    };
+    let mut table = style(Display::Table);
+    table.grid.columns = vec![GridTrackSize::Auto; 2];
+    let cell = || block(vec![row(vec![label(1), label(2)])]);
+    let mut rest = least(px(0.), LengthValue::Auto);
+    rest.flex_grow = 1.;
+    rest.flex_basis = px(0.);
+    let tree = block(vec![row(vec![
+        label(2),
+        node(rest, vec![node(table, vec![cell(), cell()])]),
+        label(1),
+    ])]);
+    // The texts before the table, in its cells and after it.
+    let [before, cells @ .., after] = [3, 9, 11, 15, 17, 19];
+    assert_fresh(
+        tree,
+        &[
+            Edit::Text(cells[0], 3),
+            Edit::Text(after, 2),
+            Edit::Text(before, 1),
+            Edit::Undone(vec![Edit::Text(cells[1], 1), Edit::Text(after, 1)]),
+            Edit::Together(vec![Edit::Text(cells[2], 2), Edit::Text(cells[3], 1)]),
+            Edit::Text(cells[2], 1),
+        ],
+    );
+}

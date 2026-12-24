@@ -67,7 +67,7 @@ impl CoreLeaf {
                     reservation,
                     natural,
                     button_chrome,
-                    authored_ratio: None,
+                    ..Default::default()
                 })
             });
         Self {
@@ -161,13 +161,9 @@ impl CoreLeaf {
                         if let Ok((measured, pts)) = measurer.unwrapped(label, font, i32::MAX) {
                             let mut text_w = measured.width.max(0);
                             let mut text_h = measured.height.max(0);
-                            if let Some(p) = pts {
-                                if p[0] >= 0.0 {
-                                    text_w = text_w.max(points(p[0]));
-                                }
-                                if p[1] >= 0.0 {
-                                    text_h = text_h.max(points(p[1]));
-                                }
+                            if let Some([exact_w, exact_h, _]) = pts {
+                                text_w = text_w.max(points(exact_w));
+                                text_h = text_h.max(points(exact_h));
                             }
                             // Native titles round outward. A fractional button can round
                             // inward on the pixel grid and wrap even a single short word.
@@ -217,7 +213,10 @@ impl CoreLeaf {
                 };
                 #[cfg(exact_select_control)]
                 let [w, h] = self.select_size([w, h], font)?;
-                return Ok(control(w, h));
+                let mut m = control(w, h);
+                m.compresses =
+                    matches!(k, LayoutKind::Range | LayoutKind::Select | LayoutKind::File);
+                return Ok(m);
             }
             // The indicator is 20 points square. The bar is 10em wide and 1em tall.
             LayoutKind::Progress => return Ok(control(20 * 64, 20 * 64)),
@@ -225,26 +224,16 @@ impl CoreLeaf {
                 let h = self.font.units.max(0);
                 return Ok(control(h.saturating_mul(10), h));
             }
-            LayoutKind::Svg | LayoutKind::Video => {
-                let mut m = constrained(u(300 * 64), u(150 * 64));
-                m.has_natural_size = false;
-                m.contributions[0].min_content = LayoutUnit::ZERO;
-                m.ratio = self.ratio();
-                return Ok(m);
-            }
-            LayoutKind::NativeView | LayoutKind::WebView => {
+            LayoutKind::Svg | LayoutKind::Video | LayoutKind::WebView | LayoutKind::NativeView => {
                 let native = self.kind == LayoutKind::NativeView;
-                let natural = self.natural();
-                let (iw, ih) = if let Some((w, h)) = natural {
-                    (units(w)?, units(h)?)
-                } else if native {
-                    (LayoutUnit::ZERO, LayoutUnit::ZERO)
-                } else {
-                    (u(300 * 64), u(150 * 64))
-                };
-                let mut m = constrained(iw, ih);
+                // An `svg`'s `viewBox` gives it a ratio and no size.
+                let natural = self.natural().filter(|_| self.kind != LayoutKind::Svg);
+                let (w, h) = natural.unwrap_or(if native { (0., 0.) } else { (300., 150.) });
+                let mut m = constrained(units(w)?, units(h)?);
                 m.has_natural_size = natural.is_some();
-                m.contributions[0].min_content = LayoutUnit::ZERO;
+                if native {
+                    m.contributions[0].min_content = LayoutUnit::ZERO;
+                }
                 m.ratio = self.ratio();
                 return Ok(m);
             }
@@ -308,7 +297,9 @@ impl CoreLeaf {
                         ((f64::from(nat.height) * f64::from(r) / 2.0) + 0.5) as i32
                     });
                 self.first_line.set(nat.baseline);
-                return Ok(with_baseline(u(nat.width), u(nat_h), u(nat.baseline)));
+                let mut m = with_baseline(u(nat.width), u(nat_h), u(nat.baseline));
+                m.compresses = true;
+                return Ok(m);
             }
             _ => {}
         }

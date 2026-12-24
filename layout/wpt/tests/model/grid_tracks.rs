@@ -130,9 +130,8 @@ impl Resolved {
                 // Even without bracketed names, an unknown name counts from
                 // the expanded explicit grid's edge (CSS Grid 2 §8.3.1).
                 let fixed = [style.grid.columns.len(), style.grid.rows.len()][axis];
-                lines
-                    .names
-                    .set_explicit_tracks(fixed + copies * repeat.tracks.len());
+                let names = std::mem::take(&mut lines.names);
+                lines.names = names.with_explicit_tracks(fixed + copies * repeat.tracks.len());
             } else {
                 lines.repeat_needs_layout = true;
             }

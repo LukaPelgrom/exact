@@ -839,7 +839,8 @@ impl Item {
         fitted_inline: Option<U>,
     ) -> Question {
         let mut space = self.base_space(s, c, env);
-        space.ignore_own_bounds[self.axis] = self.base.is_none()
+        // A maximum that reaches a replaced item through its ratio and back can lose 1/64 px.
+        space.ignore_own_bounds[self.axis] = (self.base.is_none() || s.leaf_sizing.is_replaced())
             && (s.min_size[self.axis] != LengthValue::Auto
                 || s.max_size[self.axis] != LengthValue::Auto);
         if let Some(inline) = fitted_inline {
@@ -851,12 +852,11 @@ impl Item {
                 || self.metrics.size[0].is_some()
                 || s.size[0].is_intrinsic_keyword();
             space.ignore_own_bounds[0] = space.ignore_own_bounds[0] || s.has_intrinsic_bounds(0);
-            // A ratio-only replaced item needs the available main size to
-            // resolve its content basis (CSS Flexbox 1 §9.2, step 3E).
+            // A replaced item without a natural size fills the row, for its content basis
+            // and for its automatic minimum (CSS Flexbox 1 §4.5, §9.2 step 3E).
             if let Some(width) = c.inner[0].filter(|_| {
                 c.main == 0
                     && c.definite[0]
-                    && self.base.is_none()
                     && s.leaf_sizing.is_replaced()
                     && !s.has_intrinsic_bounds(0)
             }) {

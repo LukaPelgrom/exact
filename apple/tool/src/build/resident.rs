@@ -182,6 +182,8 @@ pub(super) fn admit_manifest(app: &Path) -> Result<contract::Manifest> {
     };
 
     let manifest = contract::Manifest::read(app)?;
+    reject_if!(exact_module_schema::local::requests_background_audio(&manifest.json) =>
+        "The resident host cannot provide audio in host.ios.backgroundModes. Build a standalone app with a local/ audio provider or remove the mode.".into());
     reject_if!(manifest.json.get("share_target").is_some() =>
         Failure::check("The resident host cannot embed share_target. Run `exact build ios --sdk simulator` for a standalone app."));
     return_if!(associated_domains(&manifest).next().is_none() => Ok(manifest));

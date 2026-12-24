@@ -25,6 +25,7 @@ pub struct MacosAdmissionRefusal {
     pub sites: BTreeSet<AdmissionSite>,
     pub message: String,
     pub guidance: Option<String>,
+    pub gaps: Option<Box<exact_core_link::AppkitGaps>>,
 }
 
 pub(super) fn keyed(key: impl Into<String>, message: impl Into<String>) -> MacosAdmissionRefusal {
@@ -197,6 +198,7 @@ pub(super) fn plan_refusals(
                 key: Some("host.macos.vector".into()),
                 message: format!("macOS cannot draw this SVG ({}). {}", issue.what, issue.fix),
                 guidance: Some(issue.fix),
+                ..Default::default()
             });
         }
     }
@@ -303,20 +305,25 @@ fn macos_checker<'a>(
             let selected = select_for_plan(plan, config, false);
             let linked = crate::links_optional::list_placement_prefix(&selected).is_some();
             refusals.extend(check_list_placement(plan, linked).err());
-            if let Err(err) = exact_core_link::admit_appkit(
+            let mut gaps = Default::default();
+            if let Err(err) = exact_core_link::admit_appkit_with_sites(
                 plan,
                 selected.archive_plan.images,
                 selected.native_hints || has_motion_refusal,
                 selected.scene_admission,
+                &mut gaps,
             ) {
-                refusals.push(link_refusal(err));
+                refusals.push(link_refusal(err, gaps));
             }
         }
         refusals.is_empty().then_some(()).ok_or(refusals)
     }
 }
 
-pub(super) fn link_refusal(raw: String) -> MacosAdmissionRefusal {
+pub(super) fn link_refusal(
+    raw: String,
+    gaps: exact_core_link::ProductGaps,
+) -> MacosAdmissionRefusal {
     let (key, guidance) = format_refusal_guidance(&raw);
     let message = match &guidance {
         Some(hint) => format!("exact-core-link did not admit plan whole: {raw}; fix: {hint}"),
@@ -326,6 +333,7 @@ pub(super) fn link_refusal(raw: String) -> MacosAdmissionRefusal {
         key,
         message,
         guidance,
+        gaps: gaps.appkit,
         ..Default::default()
     }
 }

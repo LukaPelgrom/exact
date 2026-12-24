@@ -1,4 +1,4 @@
-check = "cargo test -p exact-macos --test fieldbook --test reader --test workspace -- --ignored --test-threads=1"
+check = "cargo test -p exact-macos --lib --test fieldbook --test reader --test workspace -- --ignored --test-threads=1"
 builds = "Compile and execute the native Swift fixtures without a window server."
 
 gate = false
@@ -9,4 +9,4 @@ package = "exact-macos"
 paths = ["host/macos"]
 requires = ["xcrun --find swiftc"]
 
-reason = "Reopen a library of ten thousand notes, exercise native workspace rules and verify single-use navigation decisions."
+reason = "Reopen a library of ten thousand notes, exercise native workspace rules, verify single-use navigation decisions, reuse cached Swift compile jobs and run the signed MCP relay."

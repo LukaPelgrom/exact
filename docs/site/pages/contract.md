@@ -111,7 +111,7 @@ target/debug/exact check web apps/web-fixture/counter/app.contract
 
 To check another host, replace `web` with `ios`, `android`, `macos` or `linux`. Keep the same file path. The check runs without launching the app. Try the app on each platform you plan to ship to as well.
 
-- The web refuses `disabled` bound to state, such as `disabled=(count >= 3)`, with `web.static-required` on a page without routes, data or an `if` on state, whose actions take at most one value and only assign text, numbers or booleans. The other hosts accept it. See [State-bound attributes on the web](controls.md#state-bound-attributes-on-the-web).
+- On a page that needs only the smallest script, such as a counter with two buttons, the web refuses `disabled` bound to state, as in `disabled=(count >= 3)`, with `web.static-required`. The other hosts accept it. See [State-bound attributes on the web](controls.md#state-bound-attributes-on-the-web).
 - iOS refuses a plain checkbox (`input(type="checkbox", ...)`), while accepting a switch (`input(type="checkbox", switch, ...)`) or `button(role="checkbox", aria-checked=...)`.
 - `exact check` accepts [translated text](#translated-text) with `t` on all five hosts. Only macOS supports switching languages with `setLocale`.
 

@@ -471,9 +471,17 @@ class Products(unittest.TestCase):
                     resources[name] = original
             imported = self.root / "imported"
             imported.mkdir()
+            changed = self.root / "changed"
+            changed.mkdir()
+            signed = dict(meta, product="ios-archive")
+            approved["UIBackgroundModes"] = ["audio"]
+            (app / "Info.plist").write_bytes(plistlib.dumps(approved))
             selected = (None, {"UUID": "UUID"}, None, "pinned", "iPhone Distribution: Example")
             with patch.object(release, "apple_identity", return_value=selected):
-                release.sign_apple(root, dict(meta, product="ios-archive"), imported, imported)
+                with self.assertRaisesRegex(ValueError, "export changed.*background modes"):
+                    release.sign_apple(root, signed, changed, changed)
+                resources["Info.plist"] = plistlib.dumps(approved)
+                release.sign_apple(root, signed, imported, imported)
             self.assertFalse((imported / "signed.xcarchive.zip").exists())
 
     def test_eas_worker_publishes_an_export_and_draft_together(self):
@@ -1055,6 +1063,22 @@ class Products(unittest.TestCase):
         manifest.write_bytes(release.encode(config))
         meta["source"] = release.source_id(self.app)
 
+    def request_background_audio(self, meta):
+        manifest = self.app / "app.json"
+        config = json.loads(manifest.read_bytes())
+        config["host"] = {"ios": {"backgroundModes": ["audio"]}}
+        manifest.write_bytes(release.encode(config))
+        meta["source"] = release.source_id(self.app)
+
+    def test_background_audio_requires_an_externally_signed_archive(self):
+        root, meta, app, info = self.unsigned_archive()
+        self.request_background_audio(meta)
+        for modes in ([], ["audio"]):
+            info["UIBackgroundModes"] = modes
+            (app / "Info.plist").write_bytes(plistlib.dumps(info))
+            with self.assertRaisesRegex(ValueError, "ios-archive"):
+                self.preview(root, meta)
+
     def test_plan_checks_apple_archive_before_requesting_signing_tools(self):
         root, meta = self.prepared("ios")
         archive = root / "App.xcarchive"
@@ -1081,6 +1105,15 @@ class Products(unittest.TestCase):
         self.assertIn("archive-layout", result["checked"])
         self.assertIn("native-uuid", result["pending"])
         self.assertIn("signing", result["pending"])
+        self.request_background_audio(meta)
+        for modes in ([], ["fetch"], "audio"):
+            info["UIBackgroundModes"] = modes
+            (app / "Info.plist").write_bytes(plist(info))
+            with self.assertRaisesRegex(ValueError, "UIBackgroundModes.*audio"):
+                self.preview(root, meta)
+        info["UIBackgroundModes"] = ["audio", "fetch"]
+        (app / "Info.plist").write_bytes(plist(info))
+        self.assertIn("archive-layout", self.preview(root, meta)["checked"])
         record = root / "linked-expressions.json"
         record.touch()
         with self.assertRaisesRegex(ValueError, r"linked-expressions\.json"):

@@ -274,7 +274,7 @@ impl<T: LayoutTree> LayoutJob<T> {
             .is_empty()
             .then(|| w.posting.take().unwrap().finish(self.state.serial, tables))
     }
-    /// Public for tests and the corpus: no product lays out outside a turn.
+    /// For the build-time bake, tests and the corpus: a running product lays out in turns.
     pub fn deliver_shaping(
         &mut self,
         ticket: ShapeTicket,
@@ -443,12 +443,11 @@ impl JobState {
         {
             self.caches_peak = live;
             if let Some(work) = &mut self.spare_work {
-                work.dirty_prev.shrink_to(32);
                 work.stack.shrink_to(16);
                 work.cold_obs.records.shrink_to(64);
                 work.cold_obs.bookmarks.shrink_to(32);
                 work.frame_pool = Default::default();
-                core::mem::take(&mut work.intrinsic_memos).retire(&self.arena);
+                work.intrinsic_memos.retire(&self.arena);
             }
             core::mem::take(&mut self.leaf_memos).retire(&self.arena);
             self.trim_idle_shaping();

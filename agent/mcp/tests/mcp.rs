@@ -748,20 +748,14 @@ fn seeded_handoff_url_and_bounded_audit_ring() {
     assert!(last.seq > AUDIT_CAP as u64);
 }
 
-#[test]
-fn seeded_malformed_and_oversized_frames_fail_closed() {
+fn note_session(manifest: AgentManifest) -> McpSession<InMemoryHost> {
     let policy = OwnedDelegationPolicy {
         ceiling: EffectCeiling::AllowBoundedWrites,
         allowed_collections: Some(vec![0]),
         max_changed_rows: 2,
         max_changed_fields: 4,
     };
-    let mut session = McpSession::new(
-        test_manifest(),
-        policy,
-        "agent-proto",
-        InMemoryHost::default(),
-    );
+    let mut session = McpSession::new(manifest, policy, "agent-proto", InMemoryHost::default());
     session
         .register_operation(RegisteredOperation {
             name: "checkNote".into(),
@@ -773,6 +767,12 @@ fn seeded_malformed_and_oversized_frames_fail_closed() {
         })
         .unwrap();
 
+    session
+}
+
+#[test]
+fn seeded_malformed_and_oversized_frames_fail_closed() {
+    let mut session = note_session(test_manifest());
     // 1. Pre-initialize tools/list is refused with -32002; notification returns None
     // and notifications/initialized before initialize MUST NOT initialize the session.
     let pre = rpc(
@@ -834,4 +834,125 @@ fn seeded_malformed_and_oversized_frames_fail_closed() {
     assert_eq!(lines[6]["error"]["code"], -32602); // unknown tool
     assert_eq!(lines[7]["result"]["isError"], true); // bad receipt / args
     assert_eq!(session.host().commits, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn seeded_local_session_requires_consent_and_ends_on_drop() {
+    use exact_agent_mcp::LocalMcp;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let library = root.join("library");
+    let path = root.join("mcp/stdio");
+    let manifest = test_manifest();
+    let mut deny_first = true;
+    let open = move |_: &dyn Fn(Duration) -> bool| {
+        if std::mem::take(&mut deny_first) {
+            return None;
+        }
+        let mut session = note_session(manifest.clone());
+        session.host_mut().seed_note("n1", "Draft", "open");
+        Some(session)
+    };
+    let mode = |file: &std::path::Path| file.metadata().unwrap().permissions().mode() & 0o777;
+    let server = LocalMcp::bind(&library, open.clone()).unwrap();
+    assert_eq!(mode(&root.join("mcp")), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    let busy = LocalMcp::bind(&library, open.clone()).err().unwrap();
+    assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(busy.to_string().contains("close"), "{busy}");
+    let connect = || {
+        let stream = UnixStream::connect(&path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        BufReader::new(stream)
+    };
+    assert_eq!(connect().read(&mut [0]).unwrap(), 0);
+    let authorized = || {
+        let mut stream = connect();
+        let mut ready = [0];
+        stream.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"\n");
+        stream
+    };
+    let call = |client: &mut BufReader<UnixStream>, method: &str, params: Value| {
+        writeln!(
+            client.get_mut(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut reply = String::new();
+        client.read_line(&mut reply).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let mut client = authorized();
+    assert_eq!(
+        call(&mut client, "initialize", json!({}))["result"]["protocolVersion"],
+        "2025-03-26"
+    );
+    assert_eq!(
+        call(&mut client, "tools/list", json!({}))["result"]["tools"],
+        json!(mcp_progressive_tools())
+    );
+    let args = json!({"name":"invoke","arguments":{"operation":"checkNote","args":{"id":"n1"}}});
+    assert_eq!(
+        call(&mut client, "tools/call", args)["result"]["structuredContent"]["ok"],
+        true
+    );
+    drop(client);
+    let mut next = authorized();
+    assert_eq!(
+        call(&mut next, "tools/list", json!({}))["error"]["code"],
+        -32002
+    );
+    drop(server);
+    assert_eq!(next.read(&mut [0]).unwrap(), 0);
+    assert!(!path.exists());
+    let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(stale);
+    drop(LocalMcp::bind(&library, open.clone()).unwrap());
+    assert!(!path.exists());
+    let dir = root.join("mcp");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(LocalMcp::bind(&library, open.clone()).is_err());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&path, "keep").unwrap();
+    assert!(LocalMcp::bind(&library, open).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn seeded_local_drop_cancels_pending_consent() {
+    use exact_agent_mcp::LocalMcp;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (start, started) = channel();
+    let (done, finished) = channel();
+    let limit = Duration::from_secs(10);
+    let server = LocalMcp::bind(&temp.path().join("library"), move |cancelled| {
+        start.send(cancelled(Duration::ZERO)).unwrap();
+        done.send(cancelled(limit)).unwrap();
+        None::<McpSession<InMemoryHost>>
+    })
+    .unwrap();
+    let connect = || {
+        let client = UnixStream::connect(temp.path().join("mcp/stdio")).unwrap();
+        assert!(!started.recv_timeout(limit).unwrap());
+        client
+    };
+    drop(connect());
+    assert!(finished.recv_timeout(limit).unwrap(), "client disconnected");
+    let _client = connect();
+    drop(server);
+    assert!(finished.try_recv().unwrap(), "store closed");
 }

@@ -133,6 +133,41 @@ const UNBOUNDED: u32 = u32::MAX / 2;
 type General<'a> =
     dyn Fn(&mut JobState, &mut Work, Question, &mut Budget) -> Option<FrameAnswer> + 'a;
 
+/// The content widths found by a run, and whether only the max-content width counts. Those of
+/// earlier runs no longer count, and leave their room to the next.
+#[derive(Default)]
+pub struct WidthMemos {
+    pub(super) pages: Pages<(u32, bool, MinMaxSizes)>,
+    pub(super) run: u32,
+}
+impl WidthMemos {
+    /// The most memos that keep their room.
+    const KEPT: usize = 1024;
+
+    #[inline]
+    pub fn get(&self, node: &NodeKey) -> Option<(bool, MinMaxSizes)> {
+        let &(run, max_only, sizes) = self.pages.get(node)?;
+        (run == self.run).then_some((max_only, sizes))
+    }
+    #[inline]
+    pub fn insert(&mut self, node: NodeKey, max_only: bool, sizes: MinMaxSizes) {
+        self.pages.insert(node, (self.run, max_only, sizes));
+    }
+    pub(crate) fn remove(&mut self, node: &NodeKey) {
+        self.pages.remove(node);
+    }
+    /// Starts another run.
+    pub(crate) fn forget(&mut self, arena: &FragmentArena) {
+        self.run = self.run.wrapping_add(1);
+        if self.run == 0 || self.pages.len() > Self::KEPT {
+            self.retire(arena);
+        }
+    }
+    pub(crate) fn retire(&mut self, arena: &FragmentArena) {
+        core::mem::take(&mut self.pages).retire(arena);
+    }
+}
+
 /// Mutable session context for synchronous cold inline fast paths.
 /// Uses the job's existing `SolverRegistry` and shared stateless dispatch frames,
 /// so unused solvers link no code (P9) and deep recursion allocates no frames.
@@ -140,7 +175,7 @@ pub struct ColdContext<'a> {
     /// The job's memos, out of `state` while the context lives.
     pub leaf_memos: &'a mut Pages<LeafMemo>,
     /// The run's memos, out of `work` while the context lives.
-    pub intrinsic_memos: &'a mut Pages<(bool, MinMaxSizes)>,
+    pub intrinsic_memos: &'a mut WidthMemos,
     pub prev: Option<FragmentId>,
     transient_decline: bool,
     recording: bool,
@@ -842,7 +877,7 @@ impl<T: LayoutTree> Asking<'_, T> {
                 .caches
                 .observation(&q.node)
                 .and_then(|o| o.accepted())
-        } else if work.dirty_prev.is_empty() {
+        } else {
             // Asked again in a run that records nothing, a box reuses what its last answer can.
             whole
                 .then(|| {
@@ -852,11 +887,6 @@ impl<T: LayoutTree> Asking<'_, T> {
                         .latest_layout(self.tree.epoch(q.node))
                 })
                 .flatten()
-        } else {
-            work.dirty_prev
-                .iter()
-                .find(|(n, _)| *n == q.node)
-                .map(|(_, id)| *id)
         };
         let allow_cold = self.state.builtin_solvers[slot] == 2
             && (!work.record_observations || record_tx_cold)
@@ -932,93 +962,14 @@ impl<T: LayoutTree> Asking<'_, T> {
         });
         self.state.leaf_memos = leaf_memos;
         work.intrinsic_memos = intrinsic_memos;
-        if used_cold {
-            work.used_cold = true;
-        } else {
+        if !used_cold {
             work.cold_obs.clear();
         }
         inline_res
     }
 
-    #[cold]
-    #[inline(never)]
-    fn seed_caches_along_dirty_path(
-        &mut self,
-        root_frag: FragmentId,
-        seed_caches: bool,
-        dirty_prev: &mut Vec<(NodeKey, FragmentId)>,
-    ) {
-        let mut stack = Vec::with_capacity(8);
-        let mut children = Vec::new();
-        stack.push(root_frag);
-        while let Some(fid) = stack.pop() {
-            children.clear();
-            self.state.arena.with(fid, |f| {
-                children.extend(f.children.iter().map(|c| c.fragment));
-            });
-            for &cid in &children {
-                let (cnode, cspace, cepoch, cprov, has_children) =
-                    self.state.arena.with(cid, |f| {
-                        (
-                            f.node,
-                            f.key.0,
-                            f.key.1,
-                            f.provisional,
-                            !f.children.is_empty(),
-                        )
-                    });
-                if !self.tree.contains(cnode) || cprov.is_some() || cspace == SpaceId::default() {
-                    continue;
-                }
-                if self.tree.epoch(cnode) != cepoch {
-                    if has_children {
-                        if dirty_prev.len() < 64 {
-                            dirty_prev.push((cnode, cid));
-                        }
-                        stack.push(cid);
-                    }
-                    continue;
-                }
-                if !seed_caches {
-                    continue;
-                }
-                let cs = self.tree.style(cnode);
-                if cs.position == Position::Sticky || cs.establishes_columns() {
-                    continue;
-                }
-                let solver = match cs.display {
-                    Display::Flex | Display::InlineFlex => Solver::Flex,
-                    Display::Grid
-                    | Display::InlineGrid
-                    | Display::GridLanes
-                    | Display::InlineGridLanes => Solver::Grid,
-                    Display::Block => Solver::Block,
-                    _ => continue,
-                };
-                let cache = self.state.caches.cache_for(&self.state.arena, cnode);
-                if cache
-                    .lookup(solver, CacheKind::Layout, (cspace, cepoch))
-                    .is_none()
-                {
-                    cache.store(solver, CacheKind::Layout, cid);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn tx_root_cold_ok(&self, work: &Work, q: &Question, input: CacheInput) -> bool {
-        !work.record_observations
-            || (q.solver == Solver::Grid
-                && matches!(
-                    input,
-                    CacheInput::Box(CacheKind::Layout | CacheKind::Measure, ..)
-                )
-                && !self.state.patched_live.contains_key(&q.node)
-                && (self.state.bookmarks.get(&q.node).is_none()
-                    || self.tree.style(q.node).display.is_grid_lanes()))
-    }
-
+    /// Tries the fast path on a root that `LayoutJob::start` asked without a budget. `None`
+    /// leaves its frame on the stack.
     #[inline(never)]
     pub(crate) fn try_root_cold(
         &mut self,
@@ -1029,126 +980,18 @@ impl<T: LayoutTree> Asking<'_, T> {
         if !self.registry.is_default() || budget.remaining <= 1 {
             return None;
         }
+        let top = w.stack.last()?;
+        let (node, solver, input) = (top.node, top.solver_id, top.input);
+        let q = Question { solver, node, kind };
+        let answer = match self.try_ask_inline(w, &q, input, budget)? {
+            Ok(answer) => answer,
+            // The refusal releases what the frame holds.
+            Err(refusal) => return Some(Err(refusal)),
+        };
         let top = w.stack.pop()?;
-        let is_tx_grid_box = w.record_observations
-            && top.solver_id == Solver::Grid
-            && matches!(
-                top.input,
-                CacheInput::Box(CacheKind::Layout | CacheKind::Measure, ..)
-            )
-            && !self.state.patched_live.contains_key(&top.node);
-        let record_tx_cold =
-            is_tx_grid_box && matches!(top.input, CacheInput::Box(CacheKind::Layout, ..));
-        if (w.record_observations && !is_tx_grid_box)
-            || top.provisional.is_some()
-            || !top.solver.allows_cold_inline_dispatch()
-        {
-            w.stack.push(top);
-            return None;
-        }
-        let key = match top.input {
-            CacheInput::Box(_, s, e) => Some((s, e)),
-            _ => None,
-        };
-        let prev_root = if is_tx_grid_box {
-            self.state
-                .caches
-                .observation(&top.node)
-                .and_then(|o| o.accepted())
-        } else if !self.state.txn.active && !self.state.any_patched_descendant {
-            self.state
-                .accepted
-                .filter(|&p| self.state.arena.with(p, |f| f.node == top.node))
-        } else {
-            None
-        };
-        if record_tx_cold {
-            w.cold_obs.reset(self.state.pass_serial);
-        } else {
-            w.cold_obs.clear();
-        }
-        let any_patched = self.state.any_patched_descendant || !self.state.patched_live.is_empty();
-        let arena = self.state.arena.clone();
-        let ctx = StepContext {
-            prior: None,
-            tree: self.tree,
-            arena: &arena,
-            node: top.node,
-            key,
-            child: None,
-            child_proof: None,
-            provisional: top.provisional,
-            shaping: &[],
-            inline_cache: None,
-        };
-        let mut leaf_memos = core::mem::take(&mut self.state.leaf_memos);
-        let mut intrinsic_memos = core::mem::take(&mut w.intrinsic_memos);
-        let mut cold = ColdContext {
-            leaf_memos: &mut leaf_memos,
-            intrinsic_memos: &mut intrinsic_memos,
-            prev: prev_root,
-            transient_decline: false,
-            recording: record_tx_cold,
-            patches: is_tx_grid_box && any_patched,
-            bookmarks: is_tx_grid_box,
-            registry: self.registry,
-            state: self.state,
-            work: w,
-            general: None,
-            general_held: false,
-            answers_taken: 0,
-            prev_holds_taken: !record_tx_cold,
-            prev_of_this_run: false,
-        };
-        let res = top
-            .solver
-            .try_answer_cold_inline(&kind, &ctx, &mut cold, budget);
-        self.state.leaf_memos = leaf_memos;
-        w.intrinsic_memos = intrinsic_memos;
-        match res {
-            Some(Ok(answer)) => {
-                w.used_cold = true;
-                w.recycle_frame(top.solver_id, top.solver);
-                self.finish_inline_answer(
-                    w,
-                    top.caller.as_ref(),
-                    top.node,
-                    top.solver_id,
-                    top.input,
-                    answer,
-                );
-                Some(Ok(()))
-            }
-            Some(Err(e)) => {
-                w.cold_obs.clear();
-                if let CacheInput::Box(_, id, _) = top.input {
-                    self.state.arena.release_space(id);
-                }
-                Some(Err(e))
-            }
-            None => {
-                w.cold_obs.clear();
-                if budget.remaining > 1 {
-                    w.cold_declined.insert(top.node);
-                }
-                if !is_tx_grid_box {
-                    if let Some(prev) = prev_root {
-                        let (prev_space, prev_epoch) =
-                            self.state.arena.with(prev, |f| (f.key.0, f.key.1));
-                        if key.is_some_and(|(s, e)| s == prev_space && e != prev_epoch) {
-                            w.warm_same_space = true;
-                            let seed_caches = self.state.last_layout_used_cold;
-                            self.seed_caches_along_dirty_path(prev, seed_caches, &mut w.dirty_prev);
-                            if seed_caches {
-                                self.state.last_layout_used_cold = false;
-                            }
-                        }
-                    }
-                }
-                w.stack.push(top);
-                None
-            }
-        }
+        w.recycle_frame(solver, top.solver);
+        self.finish_inline_answer(w, top.caller.as_ref(), node, solver, input, answer);
+        Some(Ok(()))
     }
 
     #[inline(never)]

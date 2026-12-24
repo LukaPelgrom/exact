@@ -104,6 +104,36 @@ pub(super) fn checked(cmd: &mut Command, op: &str) -> Result<Output, String> {
     Ok(output)
 }
 
+pub(super) const MCP_RELAY: &str = "Helpers/exact-mcp";
+
+pub(super) fn sign_app(
+    bundle: &Path,
+    identity: Option<&str>,
+    entitlements: Option<&Path>,
+) -> Result<(), String> {
+    let signer = || {
+        let mut cmd = Command::new("/usr/bin/codesign");
+        cmd.args(["--force", "--sign", identity.unwrap_or("-")]);
+        if identity.is_some() {
+            cmd.args(["--options", "runtime", "--timestamp"]);
+        }
+        cmd
+    };
+    let contents = bundle.join("Contents");
+    let helper = contents.join(MCP_RELAY);
+    reject_if!(contents.is_symlink() || contents.join("Helpers").is_symlink() || helper.is_symlink() =>
+        "build a fresh app with a regular helper inside Contents/Helpers");
+    if helper.try_exists().map_err(|e| e.to_string())? {
+        checked(signer().arg(helper), "sign macOS MCP relay")?;
+    }
+    let mut app = signer();
+    if let Some(file) = entitlements {
+        app.arg("--entitlements").arg(file);
+    }
+    checked(app.arg(bundle), "sign macOS app")?;
+    verify(bundle)
+}
+
 pub(super) fn verify(path: &Path) -> Result<(), String> {
     run_tool!("codesign", "--verify", "--deep", "--strict", path =>
         "verify signature with codesign")?;
@@ -219,10 +249,7 @@ pub(super) fn stage_image(
         verify(&staged_app)?;
     }
     if let Some(id) = identity.filter(|_| !product.hardened_runtime) {
-        run_tool!("codesign", "--force", "--options", "runtime", "--timestamp",
-            "--sign", id, &staged_app =>
-            "sign staged app")?;
-        verify(&staged_app)?;
+        sign_app(&staged_app, Some(id), None)?;
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink("/Applications", stage.join("Applications"))

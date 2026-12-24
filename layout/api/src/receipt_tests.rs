@@ -287,3 +287,58 @@ fn the_first_charge_compares_as_a_job_does() {
         }
     }
 }
+
+/// A charge ends after 256 boxes in short lists too, where the last box it admits has more
+/// below it. Every box differs, so that each one visited writes an operation.
+#[test]
+fn a_charge_ends_at_its_limit_inside_short_lists() {
+    let arena = FragmentArena::default();
+    let tree = |kids: usize, count: usize, width: i32| {
+        let mut ids: Vec<Option<FragmentId>> = vec![None; count];
+        for i in (0..count).rev() {
+            let below = kids * i + 1..(kids * i + 1 + kids).min(count);
+            let place = |id: &Option<FragmentId>| PlacedChild {
+                fragment: id.unwrap(),
+                offset: LayoutPoint::default(),
+            };
+            let children = ids.get(below).unwrap_or(&[]).iter().map(place).collect();
+            ids[i] = Some(arena.insert(Fragment {
+                node: NodeKey {
+                    index: i as u32,
+                    generation: 1,
+                },
+                size: LayoutSize {
+                    width: LayoutUnit::from_raw(width),
+                    ..Default::default()
+                },
+                children,
+                ..Default::default()
+            }));
+        }
+        ids[0].unwrap()
+    };
+    for (kids, count) in [(1, 1000), (2, 1000), (3, 1000), (4, 1365)] {
+        let (old, new) = (tree(kids, count, 1), tree(kids, count, 2));
+        let budget = &mut Budget::new(1);
+        let begun = ReceiptDiffJob::begin(&arena, Some(old), new, false, &mut None, budget);
+        let mut job = begun
+            .err()
+            .expect("the first charge compared the whole tree");
+        let written = |job: &ReceiptDiffJob| {
+            let ops = &job.ops;
+            let held: usize = ops.chunks.iter().map(Vec::len).sum();
+            held + ops.tail.len() + ops.collected.len()
+        };
+        let mut before = written(&job);
+        assert_eq!(before, 257, "the root and 256 below it, {kids} in a list");
+        let receipt = loop {
+            if let Some(receipt) = job.step(&mut Budget::new(1)) {
+                break receipt;
+            }
+            let now = written(&job);
+            assert!(now - before <= 256, "{} visits", now - before);
+            before = now;
+        };
+        assert_eq!((before, receipt.ops.len()), (count, count));
+    }
+}

@@ -1,0 +1,16 @@
+component App:
+  state distance = 0
+
+  action drag(dx: number, dy: number):
+    let next = distance + dx / 40
+    distance = next < -2.5 ? -2.5 : next > 2.5 ? 2.5 : next
+
+  action center:
+    distance = 0
+
+  view:
+    column width="100%" height="100%" align-items="center" justify-content="center" gap=24:
+      row width="100%" height=140 align-items="center" justify-content="center" pan=drag touch-action="pan-y" testId="carousel":
+        text "Photo" width="7rem" height="5rem" padding=16 background-color="light-dark(#2563EB, #1D4ED8)" color="light-dark(#FFFFFF, #F8FAFC)" border-radius=12 testId="photo" translate=`${distance * 40}px 0px` rotate=(distance * 5)
+      text `Tilt: ${distance * 5}°` testId="angle"
+      button "Center" press=center testId="center"

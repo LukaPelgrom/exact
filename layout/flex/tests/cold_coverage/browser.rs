@@ -548,6 +548,41 @@ fn a_text_taller_than_its_box_keeps_its_baseline() {
 }
 
 #[test]
+fn a_scroll_container_squeezed_by_its_row_gives_the_row_its_lower_edge_as_baseline() {
+    let hidden = |s: &mut BoxStyle| s.overflow = [Overflow::Hidden; 2];
+    let bordered = |s: &mut BoxStyle| {
+        s.overflow = [Overflow::Hidden; 2];
+        let [top, right, bottom, left] = [support::px(2.); 4];
+        s.border = LayoutSides {
+            top,
+            right,
+            bottom,
+            left,
+        };
+    };
+    for (text, width) in [(words(2, hidden), 80.), (words(2, bordered), 84.)] {
+        let row = flex(|s| s.max_size[1] = px(10.), vec![text]);
+        let block = flex(|s| s.display = Display::Block, vec![row]);
+        let page = |s: &mut BoxStyle| {
+            s.size[0] = px(320.);
+            s.align_items = AlignItems::Baseline;
+        };
+        let squeezed = [width, 10., 0., 10.];
+        check(
+            "",
+            flex(page, vec![block, sized(5., 20.)]),
+            &[
+                [320., 20., 0., 0.],
+                squeezed,
+                squeezed,
+                squeezed,
+                [5., 20., width, 0.],
+            ],
+        );
+    }
+}
+
+#[test]
 fn a_negative_end_margin_keeps_scrollable_overflow_at_the_item_start() {
     // The item starts 47 or 49 px in, and its 30 or 20 px of end padding follows.
     for (margin, expected) in [
@@ -1009,6 +1044,72 @@ fn a_wrapping_column_breaks_where_a_percentage_minimum_makes_its_text_shorter() 
             [300., 48., 0., 0.],
             [150., 32., 0., 0.],
             [300., 16., 0., 32.],
+        ],
+    );
+}
+
+/// At its own content width such an item wraps a text that its layout gives more room, and
+/// the row around the column gives the column the height of that layout.
+#[test]
+fn a_wrapping_column_breaks_for_any_percentage_width_inside_an_item_of_percentage_width() {
+    let case = |name: &str, width: f32, count, edit: fn(&mut BoxStyle), row: [[f64; 2]; 3]| {
+        let block = |s: &mut BoxStyle| (s.display, s.size[0]) = (Display::Block, pct(width));
+        let items = vec![flex(block, vec![words(count, edit)]), sized(400., 0.)];
+        let centered = |s: &mut BoxStyle| {
+            s.size[0] = pct(1.);
+            s.align_items = AlignItems::Center;
+        };
+        let centered = column(centered, vec![wrapping(|_| {}, items)]);
+        let [column, item, text] = row.map(|[w, x]| [w, 16., x, 0.]);
+        let page = [500., 16., 0., 0.];
+        check(
+            name,
+            flex(|s| s.size[0] = px(500.), vec![centered]),
+            &[page, page, column, item, text, [400., 0., column[2], 16.]],
+        );
+    };
+    let overhangs = |s: &mut BoxStyle| (s.size[0], s.margin[1]) = (pct(1.), px(-8.));
+    case(
+        "negative margin",
+        0.5,
+        2,
+        overhangs,
+        [[472., 14.], [236., 14.], [236., 14.]],
+    );
+    let whole = [[500., 0.], [500., 0.], [250., 0.]];
+    case("width", 1., 3, |s| s.size[0] = pct(0.5), whole);
+    case("maximum", 1., 3, |s| s.max_size[0] = pct(0.5), whole);
+    let padded = [[480., 10.], [240., 10.], [240., 10.]];
+    case("padding", 0.5, 2, |s| s.padding[3] = pct(0.1), padded);
+    let inset = [[480., 10.], [240., 10.], [216., 34.]];
+    case("margin", 0.5, 2, |s| s.margin[3] = pct(0.1), inset);
+}
+
+#[test]
+fn a_wrapping_column_breaks_for_a_flex_basis_inside_an_item_of_percentage_width() {
+    // At the content width of 160 px each text gets 80, too little for the second.
+    let share = |count| {
+        let whole = |s: &mut BoxStyle| (s.flex_grow, s.flex_basis) = (1., px(0.));
+        words(count, whole)
+    };
+    let row = flex(|s| s.size[0] = pct(1.), vec![share(1), share(3)]);
+    let centered = |s: &mut BoxStyle| {
+        s.size[0] = pct(1.);
+        s.align_items = AlignItems::Center;
+    };
+    let centered = column(centered, vec![wrapping(|_| {}, vec![row, sized(400., 0.)])]);
+    let page = [500., 16., 0., 0.];
+    check(
+        "",
+        flex(|s| s.size[0] = px(500.), vec![centered]),
+        &[
+            page,
+            page,
+            page,
+            page,
+            [250., 16., 0., 0.],
+            [250., 16., 250., 0.],
+            [400., 0., 0., 16.],
         ],
     );
 }

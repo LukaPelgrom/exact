@@ -1208,8 +1208,8 @@ fn uikit_rotation_requires_paint_order_for_active_choices() {
 }
 
 #[test]
-fn uikit_accepts_closed_rotation_choices_only() {
-    use exact_core_plan::{AdmissionHost, AdmissionSite};
+fn uikit_keeps_string_rotations_closed() {
+    use exact_core_plan::AdmissionHost;
     let plan = |rotation: &str| {
         let source = format!(
             r#"component App:
@@ -1294,10 +1294,8 @@ fn uikit_accepts_closed_rotation_choices_only() {
         let mut refused = Vec::new();
         let admission = exact_core_link::DYNAMIC
             .admit_on(AdmissionHost::UIKit, &p, |site, key| {
-                if let AdmissionSite::Binding(id) = site {
-                    if key.starts_with("value.style.rotate") {
-                        refused.push(p.binding(id).id);
-                    }
+                if key.starts_with("value.style.rotate") {
+                    refused.push(site.binding(&p).unwrap().id);
                 }
             })
             .unwrap();

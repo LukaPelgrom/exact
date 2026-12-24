@@ -43,7 +43,7 @@ macro_rules! selection_flags {
         #[derive(Clone, Debug, Default)]
         pub struct SelectedPlan {
             pub archive_plan: CoreArchivePlan,
-            release_links: Option<Result<String, String>>,
+            release_links: Option<Result<String, crate::MacosAdmissionRefusal>>,
             pub(crate) account: Option<exact_apple_tool::build::account_origin::Account>,
             pub(crate) workspace_columns: Vec<String>,
             pub worker_font_weights: Vec<u32>,
@@ -376,17 +376,24 @@ selection_flags! {
 }
 
 impl SelectedPlan {
-    pub(crate) fn core_links(&mut self, plan: &Plan, development: bool) -> Result<String, String> {
+    pub(crate) fn core_links(
+        &mut self,
+        plan: &Plan,
+        development: bool,
+    ) -> Result<String, crate::MacosAdmissionRefusal> {
         if let Some(links) = self.release_links.take() {
             return links;
         }
-        self.archive_plan.emit_links(
-            plan,
-            self.tier2,
-            self.native_hints.then_some(self.scene_admission),
-            development,
-            &mut Default::default(),
-        )
+        let mut gaps = Default::default();
+        self.archive_plan
+            .emit_links(
+                plan,
+                self.tier2,
+                self.native_hints.then_some(self.scene_admission),
+                development,
+                &mut gaps,
+            )
+            .map_err(|raw| crate::admit::link_refusal(raw, gaps))
     }
 
     pub(crate) fn mac_prefix(&self) -> &'static str {

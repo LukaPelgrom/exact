@@ -433,14 +433,12 @@ impl Paragraph {
             let lm = logical::LogicalMargins::from_physical(parent_writing, m);
             if !logical::is_orthogonal(parent_writing, child_style.writing) {
                 let offer = match space.available[0] {
-                    Available::Definite(w) => w - lm.inline_low - lm.inline_high,
-                    Available::MinContent => intr.min_content,
-                    Available::MaxContent => intr.max_content,
+                    Available::Definite(w) => {
+                        Available::Definite(w - lm.inline_low - lm.inline_high)
+                    }
+                    offer => offer,
                 };
-                space.fixed[0] = Some((
-                    intr.max_content.min(offer).max(intr.min_content),
-                    Definite(false),
-                ));
+                space.fixed[0] = Some((intr.fit(offer), Definite(false)));
             }
             self.atomic = Some((n, style));
             return Ok(Some(f.ask_box(ctx, n, space)));

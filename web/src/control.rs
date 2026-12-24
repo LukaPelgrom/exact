@@ -17,6 +17,8 @@ pub(crate) use needs::{needs, readonly_diagnostic, Needs};
 mod adopt;
 #[path = "control/ordinary.rs"]
 mod ordinary;
+#[path = "control/submit.rs"]
+pub(crate) mod submit;
 #[path = "control/text.rs"]
 mod text;
 
@@ -26,6 +28,7 @@ use crate::projection::{
     nodes::{bound_value, managed_text, needs_control, reads_control, textarea},
     props,
 };
+use crate::sanitize::escape_inline_script;
 use exact_kernel_style::{NodeType, PropId};
 use exact_plan::EventKind::{Change, Input, Press, Submit};
 
@@ -72,6 +75,7 @@ pub(crate) struct ColdControls {
     pub control_press: bool,
     pub reader: bool,
     pub submit: bool,
+    pub login: bool,
     pub mounted_reader: bool,
     pub persisted_text: bool,
     /// The cold document mounts a managed control, which the reference writer's activation adopts.
@@ -216,14 +220,20 @@ pub(crate) fn cold_doors(
     unread: &[u32],
     active: bool,
     retain_focus: bool,
+    fragment: Option<&str>,
 ) {
-    let focus = include_str!("control/retain-focus.js");
+    let login = optional(active && cold.login, || submit::install(false));
+    let root = fragment
+        .filter(|_| !login.is_empty())
+        .map(crate::embed_build::fragment_root);
+    let focus = pick(retain_focus, include_str!("control/retain-focus.js"));
     if active && cold.persisted_text {
         html.insert_str(0, ordinary::RELOAD_EDITS);
     }
     if active && (cold.actions() || cold.reader) {
         admission::writer();
-        let mut script = String::from("<script>{const s=document.currentScript,r=s.parentNode;");
+        let parent = escape_inline_script(root.as_deref().unwrap_or("s.parentNode"));
+        let mut script = format!("<script>{{const s=document.currentScript,r={parent};");
         script.push_if(cold.actions(), "const q=r._log=[];");
         let sample = pick(cold.ordered(), "sample();");
         if cold.ordered() {
@@ -330,14 +340,25 @@ pub(crate) fn cold_doors(
                     .replace("/*control.sample*/", sample),
             );
         }
-        if retain_focus {
-            script.push_script(focus);
-        }
+        script.push_script(&login);
+        script.push_script(focus);
         // Native history restoration counts this position, even if scripts were blocked.
-        script.push_str("s.replaceWith('');}</script>");
+        script.push_str(choose(
+            root.is_some(),
+            "s?.replaceWith('');}</script>",
+            "s.replaceWith('');}</script>",
+        ));
         html.insert_str(0, &owned(&script));
-    } else if retain_focus {
-        html.push_str("<script>(()=>{const script=document.currentScript,r=script.parentElement;\nscript.remove();\n");
+    } else if retain_focus || !login.is_empty() {
+        if let Some(root) = root {
+            let root = escape_inline_script(&root);
+            html.push_str(&format!(
+                "<script>(()=>{{const r={root};document.currentScript?.remove();"
+            ));
+        } else {
+            html.push_str("<script>(()=>{const script=document.currentScript,r=script.parentElement;\nscript.remove();\n");
+        }
+        html.push_str(&login);
         html.push_str(focus);
         html.push_str("})();</script>");
     }

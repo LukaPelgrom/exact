@@ -17,6 +17,8 @@ pub struct Release {
     pub swift_pins: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub protocol_routes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_audio: bool,
 }
 
 impl Release {
@@ -49,6 +51,9 @@ impl Release {
         for grant in &self.grants {
             add("grant", serde_json::json!(grant));
         }
+        if self.background_audio {
+            add("UIBackgroundModes", serde_json::json!("audio"));
+        }
         for item in &self.protocol_routes {
             add("route", serde_json::json!(item));
         }
@@ -75,6 +80,11 @@ impl Release {
         .map_err(|errors| format!("{id}: {}", errors[0].reason))?;
         if let Some(grant) = candidate.grants.difference(&self.grants).next() {
             return Err(format!("{id}: new grant {grant:?} requires a new binary"));
+        }
+        if candidate.background_audio && !self.background_audio {
+            return Err(format!(
+                "{id}: adding audio to host.ios.backgroundModes requires a new binary"
+            ));
         }
         for (scheme, route) in &candidate.protocol_routes {
             if self.protocol_routes.get(scheme) != Some(route) {
@@ -288,9 +298,12 @@ pub(super) fn release_for(
         slices.push((pkg, "core".to_string()));
         schemas.push(unit.schema);
     }
-    if target == Target::Ios {
+    let background_audio = if target == Target::Ios {
         check_ios_location(&manifest, recording)?;
-    }
+        ios_background_audio(&manifest, packages.iter().copied())?
+    } else {
+        false
+    };
     let swift_pins = if uses_swift_sdk && app.join("modules/Package.resolved").exists() {
         swift_pins(&app)?
     } else {
@@ -325,6 +338,7 @@ pub(super) fn release_for(
         implementations,
         swift_pins,
         protocol_routes,
+        background_audio,
     })
 }
 
@@ -338,16 +352,26 @@ pub fn release(
     plan: &exact_plan::Plan,
     target: Target,
 ) -> Result<Option<Vec<u8>>, String> {
+    release_record(app, plan, target)?
+        .map(|record| serde_json::to_vec_pretty(&record))
+        .transpose()
+        .map_err(|e| e.to_string())
+}
+
+pub fn release_record(
+    app: &Path,
+    plan: &exact_plan::Plan,
+    target: Target,
+) -> Result<Option<Release>, String> {
     if recorded_providers(plan).next().is_none() {
         if target == Target::Ios {
-            check_ios_location(&read_manifest(app)?, false)?;
+            let manifest = read_manifest(app)?;
+            check_ios_location(&manifest, false)?;
+            ios_background_audio(&manifest, [])?;
         }
         return Ok(None);
     }
-    let record = inspect(app, plan, target)?;
-    serde_json::to_vec_pretty(&record)
-        .map(Some)
-        .map_err(|e| e.to_string())
+    inspect(app, plan, target).map(Some)
 }
 
 /// The empty candidate remains inspectable when an update removes its last use.

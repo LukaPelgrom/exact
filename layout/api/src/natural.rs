@@ -537,7 +537,7 @@ pub fn breaks_by_percentage(tree: &dyn LayoutTree, info: &NodeInfo<'_>, calc: &C
 fn breaks_at_own_height(tree: &dyn LayoutTree, info: &NodeInfo<'_>) -> bool {
     info.style.flex_wrap.is_balanced()
         || has_negative_margin(tree, info.children)
-        || has_percentage_minimum(tree, info.children)
+        || percentages_shorten_items(tree, info.children)
 }
 
 /// Whether a wrapping column that `counts`, or any if a box around it is `capped` at a maximum
@@ -591,19 +591,28 @@ pub fn breaks_at_content_height(
     wrapping_column(tree, arena, node, 7, breaks_at_own_height)
 }
 
-/// Whether an item can be taller while its content width is found, which counts a percentage
-/// as nothing, than in its layout, where a percentage minimum widens it or a box inside. A
-/// minimum inside counts only under an item whose own width is a percentage, as in Chromium.
-pub fn has_percentage_minimum(tree: &dyn LayoutTree, items: &[NodeKey]) -> bool {
-    fn inside(tree: &dyn LayoutTree, node: NodeKey) -> bool {
-        may_read_basis(tree, node, 0)
-            && tree.children(node).iter().any(|&ch| {
-                tree.style(ch).min_size[0].reads_basis(tree.calc_table()) || inside(tree, ch)
-            })
+/// Whether an item can be shorter in its layout than while its content width is found, which
+/// counts percentages as nothing. A minimum of its own can widen it. As in Chromium, an item
+/// whose own width is a percentage also counts where a box inside that gets less than its
+/// content width, by a percentage or a flex basis, can make another taller.
+pub fn percentages_shorten_items(tree: &dyn LayoutTree, items: &[NodeKey]) -> bool {
+    /// `found`: a box that can get less than its content width, and one whose height follows.
+    fn squeezes(tree: &dyn LayoutTree, kids: &[NodeKey], found: &mut [bool; 2]) -> bool {
+        kids.iter().any(|&ch| {
+            let info = tree.node_info(ch);
+            let s = info.style;
+            let plain = matches!(s.display, Display::Block | Display::Flex | Display::None);
+            found[0] |= s.flex_basis != LengthValue::Auto || info_may_read_basis(&info, 0);
+            found[1] |= info.has_leaf || info.has_text || !plain || s.flex_wrap != FlexWrap::Nowrap;
+            *found == [true; 2] || squeezes(tree, info.children, found)
+        })
     }
     let calc = tree.calc_table();
-    items.iter().any(|&item| {
-        let s = tree.style(item);
-        s.min_size[0].reads_basis(calc) || s.size[0].reads_basis(calc) && inside(tree, item)
-    })
+    items.len() > 1
+        && items.iter().any(|&item| {
+            let s = tree.style(item);
+            s.min_size[0].reads_basis(calc)
+                || s.size[0].reads_basis(calc)
+                    && squeezes(tree, tree.children(item), &mut [false; 2])
+        })
 }

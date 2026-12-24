@@ -81,6 +81,7 @@ function modelPlan(q, beside) {
     kind: c.kind,
     bound: c.literal === undefined && !c.unbound,
     constant: c.literal !== undefined,
+    moves: c.moves,
     editable: c.editable,
     on: Object.keys(c.on ?? {}),
     // The driver associates reset controls with a form after publication.

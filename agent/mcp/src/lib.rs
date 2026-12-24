@@ -2,13 +2,17 @@
 //! [`AgentManifest`](contract::agent_manifest::AgentManifest) and closed
 //! [`exact_operation`] rules (LLP 1213.002, LLP 1216.000, LLP 1216.001).
 //!
-//! Zero process-wide mutable state (`P12`); zero shipping app binaries link this crate (`P9`).
+//! Only apps that supply a session link the bridge (P9, P12).
 
 #![forbid(unsafe_code)]
 
 /// Offline developer workspace preflight MCP session (`LLP 1238.001`).
 pub mod dev_preflight;
 mod invoke;
+#[cfg(unix)]
+mod local;
+#[cfg(unix)]
+pub use local::LocalMcp;
 mod query;
 mod tools;
 

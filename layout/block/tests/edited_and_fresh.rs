@@ -98,6 +98,10 @@ fn insert(tree: &mut SimpleTree, parent: Option<NodeKey>, node: &Node, all: &mut
 enum Edit {
     Style(usize, BoxStyle),
     Text(usize, i32),
+    /// Puts the box into the box at the second index, at a place among its children.
+    Move(usize, usize, usize),
+    /// Adds a box, whose index is the next one, at the end of the box at this index.
+    Add(usize, BoxStyle),
     /// One turn, laid out after each edit and then rolled back.
     Undone(Vec<Edit>),
     /// One turn, laid out after each edit.
@@ -145,6 +149,7 @@ fn turns(space: &ConstraintSpace, root: &Node, edits: &[Edit], how: Lay) -> (Vec
         exact_layout_flex::flex_factory
     };
     exact_layout_grid::register_grid(&mut registry);
+    registry.table = registry.grid;
     registry.register_measured_leaves();
     let (mut tree, mut all) = (SimpleTree::default(), vec![]);
     insert(&mut tree, None, root, &mut all);
@@ -161,6 +166,8 @@ fn turns(space: &ConstraintSpace, root: &Node, edits: &[Edit], how: Lay) -> (Vec
                     let epoch = tree.epoch(all[*i]);
                     tree.set_measured_leaf(all[*i], epoch, words(*n)).unwrap();
                 }
+                Edit::Move(i, parent, at) => tree.reparent(all[*i], all[*parent], *at),
+                Edit::Add(parent, s) => all.push(tree.insert(Some(all[*parent]), s.clone())),
                 Edit::Undone(_) | Edit::Together(_) => {}
             }
         }
@@ -185,6 +192,12 @@ fn turns(space: &ConstraintSpace, root: &Node, edits: &[Edit], how: Lay) -> (Vec
                 None => {}
                 Some(Edit::Style(i, s)) => job.txn_set_style(all[*i], s.clone()),
                 Some(Edit::Text(i, n)) => job.txn_set_leaf(all[*i], words(*n)),
+                Some(Edit::Move(i, parent, at)) => {
+                    job.txn_reparent(all[*i], all[*parent], *at);
+                }
+                Some(Edit::Add(parent, s)) => {
+                    all.push(job.txn_insert(Some(all[*parent]), s.clone()));
+                }
                 Some(Edit::Undone(_) | Edit::Together(_)) => unreachable!(),
             }
             let solver = job.tree().style(all[0]).display.child_solver();
@@ -1372,4 +1385,48 @@ fn a_text_that_grew_in_a_row_gets_its_own_width_in_a_block() {
             &[Edit::Style(0, block.clone())],
         );
     }
+}
+
+/// An empty item has no content to measure. Its first child gives it an automatic minimum width,
+/// though its height stays.
+#[test]
+fn an_empty_flex_item_is_as_wide_as_the_first_box_added_to_it() {
+    let narrow = |direction| BoxStyle {
+        size: [px(30.), LengthValue::Auto],
+        align_items: AlignItems::FlexStart,
+        ..flex(direction)
+    };
+    let mut grows = style(Display::Block);
+    grows.flex_grow = 1.;
+    for direction in [FlexDirection::Row, FlexDirection::Column] {
+        for item in [style(Display::Block), grows.clone()] {
+            let list = node(flex(direction), vec![node(item, vec![])]);
+            let edits = [
+                Edit::Style(1, narrow(direction)),
+                Edit::Add(2, sized(px(200.), px(0.))),
+            ];
+            assert_fresh(node(style(Display::Block), vec![list]), &edits);
+        }
+    }
+}
+
+/// The root contains a float two boxes down. The float still makes it taller after an edit of the
+/// box between them, which reuses the layout of the box around the float.
+#[test]
+fn a_float_reaches_the_root_through_a_box_with_new_padding() {
+    let float = BoxStyle {
+        float: FloatSide::Left,
+        ..sized(px(60.), px(16.))
+    };
+    let around = node(style(Display::Block), vec![node(float, vec![])]);
+    let root = node(
+        style(Display::Block),
+        vec![node(style(Display::Block), vec![around])],
+    );
+    let narrow = sized(px(200.), LengthValue::Auto);
+    let padded = BoxStyle {
+        padding: [px(0.), px(5.), px(0.), px(0.)],
+        ..narrow.clone()
+    };
+    assert_fresh(root, &[Edit::Style(1, narrow), Edit::Style(1, padded)]);
 }

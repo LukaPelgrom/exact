@@ -34,6 +34,22 @@ component App:
 "#,
     )
     .unwrap();
+    let path = app.path().join("app.json");
+    let original = fs::read(&path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    for (modes, supported) in [
+        (serde_json::json!(["audio", "voip"]), false),
+        (serde_json::json!(["audio"]), true),
+    ] {
+        manifest["host"]["ios"]["backgroundModes"] = modes;
+        fs::write(&path, manifest.to_string()).unwrap();
+        for sdk in [SdkTarget::Simulator, SdkTarget::Device] {
+            let plan = classify_template(app.path(), sdk, &HostPackManifest::default_for(sdk));
+            assert!(!plan.stampable);
+            assert_eq!(plan.module_link, supported, "{plan:?}");
+        }
+    }
+    fs::write(&path, original).unwrap();
     build_host_pack(pack.path(), SdkTarget::Device, COMMIT_A, "core");
     let req = StampRequest {
         app_dir: app.path(),

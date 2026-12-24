@@ -356,12 +356,9 @@ pub(crate) struct Work {
     pub(crate) root: Option<FragmentId>,
     pub(crate) preserve_layout_root: bool,
     pub(crate) record_observations: bool,
-    pub(crate) warm_same_space: bool,
-    pub(crate) used_cold: bool,
-    pub(crate) dirty_prev: Vec<(NodeKey, FragmentId)>,
     /// Nodes whose cold-inline path declined dynamically during this layout run.
     pub(crate) cold_declined: NodeMarks,
-    pub(crate) intrinsic_memos: crate::pages::Pages<(bool, MinMaxSizes)>,
+    pub(crate) intrinsic_memos: cold::WidthMemos,
     /// The turn and the environment `intrinsic_memos` were read in.
     pub(crate) memos_of: (Epoch, EnvRevision),
     pub(crate) cold_obs: cold::ColdObsSink,
@@ -412,7 +409,7 @@ impl Work {
         of: (Epoch, EnvRevision),
     ) {
         if !kept {
-            core::mem::take(&mut self.intrinsic_memos).retire(arena);
+            self.intrinsic_memos.forget(arena);
         }
         self.memos_of = of;
     }
@@ -537,7 +534,6 @@ pub(crate) struct JobState {
     pub(crate) retired: RetiredWork,
     pub(crate) reclaim_next: bool,
     pub(crate) accepted: Option<FragmentId>,
-    pub(crate) last_layout_used_cold: bool,
     pub(crate) cancellations: u32,
     pub(crate) shaping: Option<Box<dyn ShapeStore>>,
     pub(crate) shaper: Option<Box<dyn Shaper>>,
@@ -590,7 +586,7 @@ impl<T: LayoutTree> LayoutJob<T> {
     /// rest of the batch and then ask the root, and a refusal this call would have
     /// returned is that poll's. A write that arrives while the batch is applied waits
     /// behind it and delays the root by nothing.
-    /// Public for tests and the corpus: no product lays out outside a turn.
+    /// For the build-time bake, tests and the corpus: a running product lays out in turns.
     pub fn start(
         &mut self,
         node: NodeKey,
@@ -801,7 +797,6 @@ impl<T: LayoutTree> LayoutJob<T> {
     /// Accepts the layout `work` finished, whose receipt is `receipt`.
     fn accept(&mut self, mut work: Box<Work>, receipt: LayoutReceipt) -> Poll {
         let root = work.root.take().unwrap();
-        self.state.last_layout_used_cold = work.used_cold;
         if let Some(old) = self.state.accepted.replace(root) {
             self.state.arena.release(old)
         }
@@ -817,7 +812,7 @@ impl<T: LayoutTree> LayoutJob<T> {
     /// finished: where one call does not apply them all, the polls after it apply the
     /// rest of that batch and the last of them answers. A poll with no layout in
     /// flight applies what is queued.
-    /// Public for tests and the corpus: no product lays out outside a turn.
+    /// For the build-time bake, tests and the corpus: a running product lays out in turns.
     pub fn step(&mut self, budget: &mut Budget) -> Poll {
         finished!(self, "step", "batch of writes", "layout");
         while budget.remaining > 0 {
@@ -1040,15 +1035,12 @@ impl JobState {
         work.joins = None;
         work.preserve_layout_root = false;
         work.record_observations = false;
-        work.warm_same_space = false;
-        work.used_cold = false;
         fn trim<T>(v: &mut Vec<T>, max: usize) {
             v.clear();
             if v.capacity() > max {
                 *v = Vec::new();
             }
         }
-        trim(&mut work.dirty_prev, 64);
         trim(&mut work.stack, 32);
         for slot in &mut work.frame_pool {
             slot.truncate(4);

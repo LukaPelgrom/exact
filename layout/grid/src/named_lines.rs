@@ -55,10 +55,6 @@ impl GridLineNames {
         self
     }
 
-    pub fn set_explicit_tracks(&mut self, tracks: usize) {
-        self.explicit_tracks = i32::try_from(tracks).unwrap_or(i32::MAX);
-    }
-
     #[inline]
     pub fn split_template(template: &str) -> Result<(String, Self), &'static str> {
         Self::split(template, None)

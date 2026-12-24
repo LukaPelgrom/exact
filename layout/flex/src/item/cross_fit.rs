@@ -34,12 +34,28 @@ impl Item {
 
     // Distribution can give descendants a block basis in a parallel
     // column item or an orthogonal row item. Refit the item's inline size.
-    pub fn refits_inline_size(&self, c: &Container, tree: &dyn LayoutTree) -> bool {
-        self.axis == 1
-            && self.cross.is_some()
-            && (self.definite_main(c) || self.fits_column_at_height())
-            && (self.needs_inline_fit || !self.stretch && self.metrics.size[0].is_none())
-            && !self.metrics.has_ratio()
+    pub fn refits_inline_size(&self, s: &BoxStyle, c: &Container, tree: &dyn LayoutTree) -> bool {
+        self.refits_ratio_minimum(s, c, tree)
+            || self.axis == 1
+                && self.cross.is_some()
+                && (self.definite_main(c) || self.fits_column_at_height())
+                && (self.needs_inline_fit || !self.stretch && self.metrics.size[0].is_none())
+                && !self.metrics.has_ratio()
+                && self.width_reads_height(tree)
+    }
+
+    /// Whether the content's narrowest width, a minimum for the width the ratio gives, can change
+    /// with the height the column distributes.
+    fn refits_ratio_minimum(&self, s: &BoxStyle, c: &Container, tree: &dyn LayoutTree) -> bool {
+        self.uses_inline_content_minimum(s)
+            && c.main == 1
+            && c.inner[0].is_some()
+            && !self.stretch
+            && !self.stretch_bound
+            && self.metrics.has_ratio()
+            && self.metrics.size[0].is_none()
+            && self.definite_main(c)
+            && !s.leaf_sizing.is_replaced()
             && self.width_reads_height(tree)
     }
 
@@ -60,7 +76,8 @@ impl Item {
         parent: &ConstraintSpace,
         kind: &mut QuestionKind,
     ) -> Option<Available> {
-        if self.axis != 1 || self.single_line && !self.refits_inline_size(c, tree) {
+        let ratio_minimum = self.refits_ratio_minimum(style, c, tree);
+        if self.axis != 1 || self.single_line && !self.refits_inline_size(style, c, tree) {
             return None;
         }
         let measure_stretch = self.stretch && matches!(kind, QuestionKind::Measure(_));
@@ -78,11 +95,12 @@ impl Item {
             Available::MaxContent
         } else if leaf_fits_bounds(style, 0) {
             return None;
-        } else if style.aspect_ratio.is_none()
-            && (self.needs_inline_fit
-                || self.fits_column_at_height()
-                || style.size[0].is_intrinsic_keyword()
-                || style.size[0] == LengthValue::Auto
+        } else if ratio_minimum
+            || style.aspect_ratio.is_none()
+                && (self.needs_inline_fit
+                    || self.fits_column_at_height()
+                    || style.size[0].is_intrinsic_keyword()
+                    || style.size[0] == LengthValue::Auto
                     // The widest item sizes its line before that line stretches it.
                     && (!self.stretch
                         || !self.single_line
@@ -132,9 +150,14 @@ impl Item {
         c: &Container,
         ctx: &StepContext<'_>,
         offer: Available,
+        height: U,
     ) -> U {
+        let mut narrowest = U::ZERO;
         let sizes = match child_answer(ctx) {
-            FrameAnswer::Intrinsic(sizes) => self.column_sizes(style, c, sizes),
+            FrameAnswer::Intrinsic(sizes) => {
+                narrowest = sizes.min_content;
+                self.column_sizes(style, c, sizes)
+            }
             FrameAnswer::Layout(id) => {
                 let CrossLimit::ColumnMinimum(min_content) = self.cross_limit else {
                     unreachable!("only a column refit measures the cross size by layout")
@@ -151,7 +174,12 @@ impl Item {
             Available::MaxContent => sizes.max_content,
             Available::MinContent => sizes.min_content,
         };
-        let preferred = self.cross_preference(style, available, sizes);
+        let preferred = if self.refits_ratio_minimum(style, c, ctx.tree) {
+            let height = height + self.metrics.edges[1];
+            self.metrics.ratio(style, 0, height).unwrap().max(narrowest)
+        } else {
+            self.cross_preference(style, available, sizes)
+        };
         let fitted = self.metrics.clamp(0, preferred);
         // If the width stays the same, the original line still supplies
         // the height. Only a new fit needs to break at that height.

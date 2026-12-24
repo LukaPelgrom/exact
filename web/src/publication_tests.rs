@@ -321,23 +321,43 @@ fn hello_and_notes_build_without_a_runtime_on_path() {
 #[test]
 fn an_action_beyond_the_small_script_brings_the_script_with_turns() {
     let scale = "action pick(n: number, by: number):\n    count = n * by";
-    for (action, button, turns) in [
+    let sheet = "if false:\n        column id=\"sheet\" height=width:\n          \
+                 column heightDragFor=\"sheet\" heightrelease=pick\n      \
+                 button `${count}` press=pick(2, 3)";
+    for (column, action, button, turns) in [
         (
+            "column width=width",
             "action pick(n: number):\n    count = n",
             "button `${count}` press=pick(2)",
             false,
         ),
-        (scale, "button `${count}` press=pick(2, 3)", true),
         (
+            "column width=width",
+            scale,
+            "button `${count}` press=pick(2, 3)",
+            true,
+        ),
+        // The page leaves out this sheet, so its drag does not bring the script.
+        ("column", scale, sheet, true),
+        (
+            "column width=width",
             "action pick:\n    if count < 2:\n      count = count + 1",
             "button `${count}` press=pick",
             true,
         ),
         // The page leaves out this arm, and the action with it.
         (
+            "column width=width",
             scale,
             "if false:\n        button `${count}` press=pick(2, 3)",
             false,
+        ),
+        // Without a length bound to state, the action still counts.
+        (
+            "column",
+            scale,
+            "if false:\n        button `${count}` press=pick(2, 3)",
+            true,
         ),
     ] {
         let (_dir, mut request) = crate::regressions_tests::fixture(&format!(
@@ -346,7 +366,7 @@ fn an_action_beyond_the_small_script_brings_the_script_with_turns() {
   state width = 100
   {action}
   view:
-    column width=width:
+    {column}:
       text "Count"
       {button}
 "#
@@ -359,7 +379,7 @@ fn an_action_beyond_the_small_script_brings_the_script_with_turns() {
 }
 
 #[test]
-fn a_record_change_or_an_event_record_alone_brings_the_script_with_turns() {
+fn a_change_to_a_record_or_an_option_or_an_event_record_alone_brings_the_script_with_turns() {
     for app in [
         r#"type Book = { rating: number }
 component App:
@@ -376,6 +396,13 @@ component App:
   view:
     column contextmenu=open:
       text x
+"#,
+        r#"component App:
+  state note: string? = none
+  action mark:
+    note = some("ready")
+  view:
+    button "Mark" press=mark
 "#,
     ] {
         let (_dir, mut request) = crate::regressions_tests::fixture(app);

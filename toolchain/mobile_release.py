@@ -629,23 +629,33 @@ def apple_archive(archive, meta, signed=True):
     return native, plan
 
 
-def apple_purposes(bundle):
+def apple_declarations(bundle):
     info = plistlib.loads((bundle / "Info.plist").read_bytes())
-    return {key: value for key, value in info.items() if key.endswith("UsageDescription")}
+    return {key: value for key, value in info.items()
+            if key.endswith("UsageDescription") or key == "UIBackgroundModes"}
 
 
-def check_apple_purposes(archive, config):
+def check_apple_declarations(archive, config, product):
     declared = config.get("apple", {}).get("permissions", {})
     check(isinstance(declared, dict), "Use an object for app.json apple.permissions.")
-    if not declared:
+    modes = config.get("host", {}).get("ios", {}).get("backgroundModes", [])
+    check(isinstance(modes, list), "Use an array for host.ios.backgroundModes.")
+    audio = "audio" in modes
+    if not declared and not audio:
         return
-    purposes = apple_purposes(only(archive / "Products/Applications", "*.app"))
+    check(not audio or product == "ios-archive",
+          "For background audio, use ios-archive to import an externally signed archive with audio in UIBackgroundModes.")
+    info = apple_declarations(only(archive / "Products/Applications", "*.app"))
+    if audio:
+        actual = info.get("UIBackgroundModes")
+        check(isinstance(actual, list) and "audio" in actual,
+              "Rebuild the archive with UIBackgroundModes containing audio as requested in host.ios.backgroundModes.")
     for key, text in declared.items():
         field = f"app.json apple.permissions.{key}"
         check(isinstance(text, str) and text.strip(), f"Supply a nonblank purpose in {field}.")
-        actual = purposes.get(key)
+        actual = info.get(key)
         if not isinstance(actual, str) or actual.strip() != text.strip():
-            reason = "differs from" if key in purposes else "is missing the purpose from"
+            reason = "differs from" if key in info else "is missing the purpose from"
             raise ValueError(f"The archived app's Info.plist {reason} {field}. "
                              "Rebuild with that purpose. For a dependency without a provider, "
                              "use ios-archive to import a signed archive that includes it.")
@@ -654,7 +664,7 @@ def check_apple_purposes(archive, config):
 def apple_resources(app):
     launch = app / "launch.exls"
     return (sha(app / "PrivacyInfo.xcprivacy"), sha(launch) if launch.exists() else None,
-            apple_purposes(app))
+            apple_declarations(app))
 
 
 def sign_apple(root, meta, work, out):
@@ -693,7 +703,7 @@ def sign_apple(root, meta, work, out):
     (app / binary).chmod(0o755)
     check(apple_product(app, meta, True) == expected, "export changed native identity or plan")
     check(apple_resources(app) == approved,
-          "export changed approved launch data, privacy manifest or usage descriptions")
+          "export changed approved launch data, privacy manifest, background modes or usage descriptions")
     if unsigned:
         shutil.make_archive(str(out / "signed.xcarchive"), "zip", root, archive.name)
     shutil.make_archive(str(out / "symbols"), "zip", archive, "dSYMs")
@@ -743,7 +753,7 @@ def approve(app, root, approval, platform, version, build):
         reject_extra_files(extra)
         check(re.fullmatch(r"[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", meta["native"]),
               "invalid archive UUID")
-        check_apple_purposes(root / "App.xcarchive", config)
+        check_apple_declarations(root / "App.xcarchive", config, meta["product"])
         domains = config.get("host", {}).get("ios", {}).get("associatedDomains", False)
         if not isinstance(domains, bool):
             check(isinstance(domains, list) and all(isinstance(v, str) and v for v in domains),

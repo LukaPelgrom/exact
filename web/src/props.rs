@@ -236,7 +236,7 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         | P::ShowsTimecodes | P::AllowsVideoFrameAnalysis | P::RequiresLinearPlayback
         | P::PreferredPeakBitRate | P::PreferredForwardBufferDuration
         | P::AutomaticallyWaitsToMinimizeStalling | P::PreventsDisplaySleepDuringVideoPlayback => {
-            Inert("platform video player hints have no HTML attribute equivalent on the web")
+            Behaviour("platform video player hints have no HTML attribute equivalent on the web")
         }
         P::Virtualized => List("data-exact-list", Printer::Boolean),
         P::EstimatedItemHeight => List("data-exact-estimate", Printer::Number),

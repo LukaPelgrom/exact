@@ -465,6 +465,7 @@ fn leaf_metrics(min: i32, natural: i32) -> LeafMetrics {
     LeafMetrics {
         size: [px(natural), px(10)],
         has_natural_size: true,
+        compresses: false,
         contributions: [
             MinMaxSizes {
                 min_content: px(min),

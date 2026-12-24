@@ -825,6 +825,7 @@ pub fn compile_macos_release(
     unsigned: bool,
     work: &Path,
     mut args: Vec<String>,
+    package_links: &[String],
 ) -> Result<Vec<String>> {
     let app_swift = has_app_swift(packages, has_launch_parts);
     let obj_dir = work.join("obj");
@@ -833,6 +834,12 @@ pub fn compile_macos_release(
     }
     fs::create_dir_all(&obj_dir)?;
     let object = obj_dir.join("host_swift.o");
+    // The separate object build must resolve each provider's imported SDKs.
+    for pair in package_links.windows(2) {
+        if matches!(pair[0].as_str(), "-I" | "-F" | "-Xcc") {
+            args.extend_from_slice(pair);
+        }
+    }
     args.extend(macos_release_swift_flags(app_swift));
     args.extend(["-o".into(), object.display().to_string()]);
     run_swift(&args, work)?;

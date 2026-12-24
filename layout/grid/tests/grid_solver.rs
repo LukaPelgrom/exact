@@ -33,10 +33,11 @@ impl SolverFrame for Leaf {
                 .map(|(size, _)| size)
                 .unwrap_or_else(|| match style.size[axis] {
                     LengthValue::Px(value) => LayoutUnit::from_f32(value, Rounding::Trunc).unwrap(),
-                    LengthValue::Percent(value) => {
-                        resolve_percent(space.percent_basis[axis].unwrap(), value, Rounding::Trunc)
-                            .unwrap()
-                    }
+                    LengthValue::Percent(value) => LayoutUnit::from_f64(
+                        percent_px(space.percent_basis[axis].unwrap(), value),
+                        Rounding::Trunc,
+                    )
+                    .unwrap(),
                     _ => fallback,
                 })
         };

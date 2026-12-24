@@ -172,15 +172,22 @@ pub(super) fn adapter(schema: &ModuleSchema, module: &str, provider_type: &str, 
         let name = &stream.name;
         let member = codegen::swift_member(name);
         let output = encode(schema, &stream.item);
-        let source = if matches!(stream.contract, StreamContract::LatestValue { .. }) {
-            format!("let (stream, producer) = ExactLatestSamples<{item}>.observe(provider.{member}(context: context), provider.context)\n    defer {{ producer.cancel() }}")
-        } else {
-            format!("let stream: AsyncStream<{item}> = provider.{member}(context: context)")
-        };
+        if matches!(stream.contract, StreamContract::LatestValue { .. }) {
+            writeln!(
+                out,
+                r#"  case {name:?}:
+    let latest = ExactLatestSamples<{item}>(provider.context)
+    return try await latest.observe(provider.{member}(context: context), publish) {{ result in
+      try {output}
+    }}"#
+            )
+            .unwrap();
+            continue;
+        }
         writeln!(
             out,
             r#"  case {name:?}:
-    {source}
+    let stream: AsyncStream<{item}> = provider.{member}(context: context)
     var last: Data?
     for await result in stream {{
       try Swift.Task.checkCancellation()

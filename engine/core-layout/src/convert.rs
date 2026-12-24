@@ -224,7 +224,7 @@ impl CoreLayoutDriver {
             StyleValue::Keyword(k) => Ok(LengthValue::Keyword(pick(&INTRINSIC, k)?.0)),
             _ => self.box_length(value, false, LengthValue::Auto),
         };
-        let mut size = [preferred(style.width)?, preferred(style.height)?];
+        let size = [preferred(style.width)?, preferred(style.height)?];
         let mut flex_item_keywords = FlexItemKeywords::default();
         let flex_basis = match style.flex_basis {
             StyleValue::Keyword(k) => {
@@ -233,15 +233,6 @@ impl CoreLayoutDriver {
             }
             value => self.box_length(value, false, LengthValue::Auto)?,
         };
-        if kind == LayoutKind::Canvas {
-            let auto_w = matches!(size[0], LengthValue::Auto);
-            let auto_h = matches!(size[1], LengthValue::Auto);
-            if auto_w && auto_h {
-                size = [LengthValue::Px(300.0), LengthValue::Px(150.0)];
-            } else if (auto_w || auto_h) && aspect_ratio.is_none() {
-                aspect_ratio = Some(AspectRatio::new(2.0, 1.0));
-            }
-        }
         let mut limits = [None; 4];
         let mut out = BoxStyle {
             display,
@@ -350,8 +341,33 @@ impl CoreLayoutDriver {
             if !style.written(StylePropId::BOX_SIZING) {
                 out.box_sizing = BoxSizing::BorderBox;
             }
-            if matches!(out.min_size[0], LengthValue::Auto) {
-                out.min_size[0] = LengthValue::Px(0.);
+        }
+        // A canvas is 300 by 150. It can hold boxes, so it is a box of that size and ratio and
+        // no leaf: the minimum a row takes from a leaf's natural size is written here.
+        if kind == LayoutKind::Canvas {
+            use LengthValue::{Auto, Px};
+            if out.size == [Auto; 2] {
+                out.size[0] = Px(300.);
+                out.box_sizing = BoxSizing::ContentBox;
+            }
+            if ar_auto || out.aspect_ratio.is_none() {
+                out.aspect_ratio = Some(AspectRatio::new(2., 1.));
+                out.aspect_ratio_content_box = true;
+            }
+            if let ([Px(width), Auto], Auto, max @ (Px(_) | Auto)) =
+                (out.size, out.min_size[0], out.max_size[0])
+            {
+                let max = if let Px(max) = max { max } else { width };
+                out.min_size[0] = Px(width.min(max).min(300.));
+            }
+        }
+        // No automatic minimum: a `textarea` scrolls and an `svg` clips.
+        let clips = kind == LayoutKind::TextArea
+            || kind == LayoutKind::Svg && !style.written(StylePropId::OVERFLOW_X);
+        for (axis, min) in out.min_size.iter_mut().enumerate() {
+            if *min == LengthValue::Auto && (clips || axis == 0 && kind == LayoutKind::ProgressBar)
+            {
+                *min = LengthValue::Px(0.);
             }
         }
         if kind.is_form_control() {
@@ -370,12 +386,6 @@ impl CoreLayoutDriver {
                     if native && !style.written(StylePropId::BOX_SIZING) =>
                 {
                     out.box_sizing = BoxSizing::BorderBox;
-                }
-                LayoutKind::Range
-                    if out.size[0].is_percentage()
-                        && matches!(out.min_size[0], LengthValue::Auto) =>
-                {
-                    out.min_size[0] = LengthValue::Px(0.);
                 }
                 _ => {}
             }

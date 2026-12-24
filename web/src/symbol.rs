@@ -5,9 +5,9 @@ use crate::projection::escape;
 use crate::resource::quote;
 use exact_core_engine::{DevStyleSnapshot, SsrNode};
 use exact_kernel_style::NodeType;
-use exact_plan::{Code, NodesId, NodesRow};
+use exact_plan::{ArmsId, Code, EventKind, NodesId, NodesRow};
 use exact_scene::Role;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum SymbolControl {
     Outside,
@@ -384,14 +384,119 @@ pub(super) fn live_source(
     Ok(format!("src:{src}"))
 }
 
-pub(crate) fn wrap(plan: &Plan, node: &NodesRow, row: String) -> String {
-    if node.node_type != NodeType::Image as u8
-        || !crate::plan::bindings(plan, node).any(|b| {
+/// Whether an image can go from one icon to another, or to a browser URL.
+fn changing(plan: &Plan, node: &NodesRow) -> bool {
+    node.node_type == NodeType::Image as u8
+        && crate::plan::bindings(plan, node).any(|b| {
             b.kind == exact_plan::BindingKind::Prop
                 && b.id == PropId::ImageSource as u16
                 && dynamic(plan, b.expr)
         })
-    {
+}
+
+/// SVG elements have no `click()`. Shared modules may also replace artwork
+/// during activation, so the recorder needs its control before the modules load.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pressed {
+    pub any: bool,
+    pub target: bool,
+    pub in_control: bool,
+    pub redrawn: bool,
+    pub fallback: bool,
+}
+
+fn under_control(plan: &Plan, parent: Option<NodesId>, arm: Option<ArmsId>) -> bool {
+    crate::mode::ancestry(plan, crate::mode::dom_parent(plan, parent, arm)).any(|id| {
+        let node = plan.node(id);
+        let button = matches!(
+            NodeType::from_wire(node.node_type),
+            Some(NodeType::Pressable | NodeType::Control)
+        );
+        (button || plan.events(&node).any(|event| event == EventKind::Press))
+            && !has_prop(plan, id.0 as usize, PropId::Href)
+    })
+}
+
+// A shared body can have callers both inside and outside controls. Follow each
+// body and slot fill once, even when a component repeats another component.
+fn control_arms(plan: &Plan) -> BTreeSet<ArmsId> {
+    let slots: BTreeSet<_> = plan
+        .component_slots
+        .iter()
+        .filter(|slot| under_control(plan, slot.parent, slot.arm))
+        .map(|slot| slot.def)
+        .collect();
+    let bodies = plan
+        .component_uses
+        .iter()
+        .map(|site| (plan.component_def(site.def).arm, site, false));
+    let fills = plan.component_use_frames.iter().filter_map(|frame| {
+        let site = plan.component_use(frame.use_id);
+        Some((frame.slot_arm?, site, slots.contains(&site.def)))
+    });
+    let mut nested = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for (arm, site, in_slot) in bodies.chain(fills) {
+        let caller = plan.caller_arm(site);
+        if !plan.baked_path(caller) {
+            continue;
+        }
+        if in_slot || under_control(plan, site.parent, caller) {
+            pending.push(arm);
+        } else if let Some((owner, _)) = plan.arm_path(caller).last() {
+            nested.entry(owner).or_default().push(arm);
+        }
+    }
+    let mut reached = BTreeSet::new();
+    while let Some(arm) = pending.pop() {
+        reached.insert(arm);
+        if let Some(children) = nested.remove(&arm) {
+            pending.extend(children);
+        }
+    }
+    reached
+}
+
+pub(crate) fn pressed(plan: &Plan) -> Pressed {
+    use crate::projection::nodes::{disposition, plan_element_in, Disposition, SVG};
+    let probe = std::cell::LazyCell::new(|| plan.unselected());
+    let svg = |node: &NodesRow| {
+        if node.node_type != NodeType::Image as u8 {
+            return NodeType::from_wire(node.node_type)
+                .is_some_and(|kind| matches!(disposition(kind), Disposition::Element(_, SVG)));
+        }
+        let mut scope = Scope::at_arm(&probe, node.arm);
+        scope.finite_items = true;
+        plan_element_in(&probe, node, Some(&scope)).is_ok_and(|(_, space)| space == SVG)
+    };
+    let shared = std::cell::LazyCell::new(|| control_arms(plan));
+    let mut drawings = Pressed::default();
+    for (_, node) in plan.view_nodes() {
+        let redrawn = changing(plan, &node);
+        if !redrawn && !svg(&node) {
+            continue;
+        }
+        drawings.any = true;
+        // A role can match the recorder even when the press bubbles to a parent.
+        let target = plan.events(&node).any(|event| event == EventKind::Press)
+            || crate::plan::first_prop(plan, &node, PropId::AccessibilityRole)
+                .is_some_and(|role| fixed_kind(plan, role.expr, widget) != Some(false));
+        let in_component = plan
+            .arm_path(node.arm)
+            .last()
+            .is_some_and(|(arm, _)| shared.contains(&arm));
+        if target || in_component || under_control(plan, node.parent, node.arm) {
+            drawings.fallback |= redrawn || in_component;
+            drawings.target |= target;
+            drawings.in_control = true;
+            drawings.redrawn |= redrawn;
+        }
+    }
+    drawings
+}
+
+pub(crate) fn wrap(plan: &Plan, node: &NodesRow, row: String) -> String {
+    if !changing(plan, node) {
         return row;
     }
     let tinted = crate::mode::style(plan, node, exact_kernel_style::StyleId::TintColor).is_some();

@@ -610,17 +610,16 @@ fn shared_dimensions_are_read_once_without_sharing_descendant_counts() {
         size: [LengthValue::Percent(0.5), LengthValue::Auto],
         ..Default::default()
     });
-    let mut crossed = Vec::new();
-    let root = tree.insert_shared(None, absolute.clone(), &mut crossed);
+    let root = tree.insert_box(None, absolute.clone(), None::<&mut fn(NodeKey)>);
     for _ in 0..12 {
-        let row = tree.insert_shared(Some(root), absolute.clone(), &mut crossed);
-        let child = tree.insert_shared(Some(row), relative.clone(), &mut crossed);
+        let row = tree.insert_box(Some(root), absolute.clone(), None::<&mut fn(NodeKey)>);
+        let child = tree.insert_box(Some(row), relative.clone(), None::<&mut fn(NodeKey)>);
         assert!(tree.hints(row).node_fixed_px_inline());
         assert_eq!(tree.deps(row).percentage, [1, 0]);
-        tree.set_shared_style(row, relative.clone(), None, &mut crossed);
+        tree.set_shared_style_inner(row, relative.clone(), None, None::<&mut fn(NodeKey)>);
         assert!(!tree.hints(row).node_fixed_px_inline());
         assert_eq!(tree.deps(row).percentage, [2, 0]);
-        tree.set_shared_style(child, absolute.clone(), None, &mut crossed);
+        tree.set_shared_style_inner(child, absolute.clone(), None, None::<&mut fn(NodeKey)>);
         assert_eq!(tree.deps(row).percentage, [1, 0]);
     }
     assert_eq!(tree.deps(root).percentage, [12, 0]);
@@ -636,7 +635,7 @@ fn shared_dimensions_are_read_once_without_sharing_descendant_counts() {
         size: [LengthValue::Auto, LengthValue::Calc(id)],
         ..Default::default()
     });
-    tree.set_shared_style(root, calculated, None, &mut crossed);
+    tree.set_shared_style_inner(root, calculated, None, None::<&mut fn(NodeKey)>);
     assert_eq!(tree.deps(root).percentage, [12, 0]);
     assert_eq!(tree.deps(root).calc, [0, 1]);
     assert_eq!(tree.deps(root).available_block, 1);
@@ -652,7 +651,7 @@ fn a_shared_calculation_is_read_in_its_current_table() {
         size: [LengthValue::Calc(id), LengthValue::Auto],
         ..Default::default()
     });
-    let first = tree.insert_shared(None, shared.clone(), &mut Vec::new());
+    let first = tree.insert_box(None, shared.clone(), None::<&mut fn(NodeKey)>);
     assert_eq!(tree.deps(first).calc, [0, 0]);
     tree.remove(first);
     tree.calc = CalcTable::default();
@@ -663,7 +662,7 @@ fn a_shared_calculation_is_read_in_its_current_table() {
         }),
         id
     );
-    let second = tree.insert_shared(None, shared.clone(), &mut Vec::new());
+    let second = tree.insert_box(None, shared.clone(), None::<&mut fn(NodeKey)>);
     assert_eq!(tree.deps(second).calc, [1, 0]);
 }
 

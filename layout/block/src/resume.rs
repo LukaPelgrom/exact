@@ -205,6 +205,19 @@ fn has_edge_baselines(
     })
 }
 
+/// A placed child's offset without its relative inset, where that reads no percentage.
+fn y_in_flow(placed: &PlacedChild, style: &BoxStyle, calc: &CalcTable) -> Option<U> {
+    if style.position != Position::Relative || style.inset == [LengthValue::Auto; 4] {
+        return Some(placed.offset.y);
+    }
+    let [top, _, bottom, _] = style.inset;
+    if top.reads_basis(calc) || bottom.reads_basis(calc) {
+        return None;
+    }
+    let shift = relative_offset(style.inset, [None; 2], Writing::default(), calc).ok()?;
+    Some(placed.offset.y - shift.y)
+}
+
 pub(crate) fn compute_baselines(
     arena: &FragmentArena,
     tree: &dyn LayoutTree,
@@ -227,7 +240,7 @@ pub(crate) fn compute_baselines(
     for i in 0..front_end {
         let p = list.get(i)?;
         if let Some(first) = arena.with(p.fragment, |f| f.baselines.first) {
-            bl.first = Some(p.offset.y + first);
+            bl.first = Some(y_in_flow(p, tree.style(children[i]), tree.calc_table())? + first);
             break;
         }
     }
@@ -244,7 +257,7 @@ pub(crate) fn compute_baselines(
         let disp = tree.style(children[i]).display;
         if let Some(last) = arena.with(p.fragment, |f| super::alignment_baseline(disp, f.baselines))
         {
-            bl.last = Some(p.offset.y + last);
+            bl.last = Some(y_in_flow(p, tree.style(children[i]), tree.calc_table())? + last);
             break;
         }
     }

@@ -29,15 +29,13 @@
 
 ["layout/unit/src/lib.rs"]
 class = "conversion"
-reason = "The named conversions. LayoutUnit::from_f32, from_f64 and saturating_from_f64 take the caller's Rounding (toward zero, down, up, or nearest with ties away from zero), refuse NaN and report or clamp saturation; to_f64 is exact; percent_px and resolve_percent take a binary fraction of a basis; fits compares two advances with the allowance of one unit."
+reason = "The named conversions. LayoutUnit::from_f32, from_f64 and saturating_from_f64 take the caller's Rounding (toward zero, down, up, or nearest with ties away from zero), refuse NaN and report or clamp saturation; to_f64 is exact; percent_px takes a binary fraction of a basis; fits compares two advances with the allowance of one unit."
 "FIT_ALLOWANCE" = "named 2, arithmetic 1, cast 1, constant 1"
-"eval_calc_f64" = "named 1, local 1, call 1"
 "fits" = "named 2, local 2, arithmetic 1, comparison 1, constant 1"
 "from_f32" = "named 2, local 1, call 2"
 "from_f64" = "named 1, local 1, call 1"
 "percent_px" = "named 3, local 1, arithmetic 1, call 2"
 "quantize" = "named 4, local 3, arithmetic 1, comparison 2, cast 1, call 8"
-"resolve_percent" = "named 1, local 1, call 2"
 "saturating_from_f64" = "named 2, local 1, arithmetic 1, cast 1, call 3"
 "to_f64" = "named 3, arithmetic 1, call 2"
 

@@ -312,6 +312,38 @@ component App:
 }
 
 #[test]
+fn inspect_shows_background_audio_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path();
+    let run = |args: &[&str]| {
+        exact_cli::run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), app)
+    };
+    let manifest = app.join("app.json");
+    fs::write(
+        &manifest,
+        r#"{"app":{"id":"org.example.alarm","name":"Alarm"},"link":["local/alarm"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("app.contract"),
+        "component App:\n  view:\n    text \"Alarm\"\n",
+    )
+    .unwrap();
+    assert_eq!(run(&["module", "new", "alarm"]).verdict, Verdict::Pass);
+    let inspect = || run(&["module", "inspect", "ios"]);
+    let plain = inspect();
+    assert_eq!(plain.verdict, Verdict::Pass, "{:?}", plain.findings);
+    assert!(!plain.text.contains("UIBackgroundModes"));
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    config["host"] = serde_json::json!({"ios":{"backgroundModes":["audio"]}});
+    fs::write(manifest, config.to_string()).unwrap();
+    let audio = inspect();
+    assert_eq!(audio.result["surface"]["background_audio"], true);
+    assert!(audio.text.contains("UIBackgroundModes includes audio"));
+}
+
+#[test]
 fn push_checks_signed_package_siblings_and_refuses_changed_provider_code() {
     use exact_module_schema::{local, Target};
     let tmp = tempfile::tempdir().unwrap();

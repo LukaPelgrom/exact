@@ -24,6 +24,9 @@ fn seeded_stamp_uses_uikit_admission_for_diary_styles() {
             r#"rotate="45deg""#,
             r#"rotate=(turned ? "y 45deg" : "none")"#,
         );
+    let tilt = source
+        .replace("  view:", "  state distance = 1\n  view:")
+        .replace(r#"rotate="45deg""#, "rotate=(distance * 5)");
     let path = app.path().join("app.contract");
     for sdk in [SdkTarget::Device, SdkTarget::Simulator] {
         let manifest = HostPackManifest::default_for(sdk);
@@ -38,13 +41,14 @@ fn seeded_stamp_uses_uikit_admission_for_diary_styles() {
                 part_pin: None,
             }),
         };
-        for valid in [source, &choice, &outlined] {
+        for valid in [source, &choice, &outlined, &tilt] {
             fs::write(&path, valid).unwrap();
             let result = classify(&req).unwrap();
             assert!(result.stampable, "{sdk:?}: {:?}", result.native_reasons);
         }
 
         for (refused, style) in [
+            (tilt.replace("(distance * 5)", "`${distance}deg`"), "rotate"),
             (
                 outlined.replace("column outline", "column tabindex=0 outline"),
                 "outline_style",

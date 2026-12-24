@@ -416,6 +416,7 @@ for(const it of eq)q.push(it);{kept_wake}if({kept_check}eq.length||dirty.size)wa
             &boot_body,
             &settle_hook,
             &first_link,
+            external,
             plan,
         );
         let ext_src = format!("(()=>{{{ext_body}}})();");
@@ -436,6 +437,7 @@ for(const it of eq)q.push(it);{kept_wake}if({kept_check}eq.length||dirty.size)wa
         &boot_body,
         &resume,
         &first_link,
+        external,
         plan,
     );
     Some(BuiltWrap::Inline(door_body))
@@ -527,9 +529,11 @@ fn build_lazy_door_body(
     boot_body: &str,
     settle_hook: &str,
     first_link: &str,
+    held_clicks: bool,
     plan: &Plan,
 ) -> String {
-    let click = crate::active::events::replay_click(plan.takes_mouse_record());
+    use crate::tx_wake::{HELD_EDITS, NOTE_EDIT};
+    let replay = crate::tx_wake::replay(plan, held_clicks);
     let external = crate::routes::external_guard(plan, "a");
     let warm = crate::routes::external_guard(plan, "e.target?.closest?.('a')");
     // Window capture can install the document listener before this same key reaches it.
@@ -540,37 +544,34 @@ fn build_lazy_door_body(
     };
     let head = format!("{root_init}function _boot(_s,initUrl){{");
     let native = crate::routes::NATIVE_LINK;
-    // A checkbox is already toggled during click capture. Keep that value through boot and
-    // let the click finish. A click cancelled before the shared script loaded needs native
-    // activation again so the browser toggles the field and sends input and change.
+    // Let the click finish after synchronous startup. A nested click() on the same button
+    // would do nothing. Preserve the checkbox value the browser already toggled before capture.
     let controls = crate::projection::nodes::controlled(plan);
     let toggle = pick(controls, "if(t.localName==='input')return mk(e);");
-    let button = pick(controls, "t.localName!=='input'&&");
     // While starting a session, distinguish live text from a completed edit.
     let text = plan.view_nodes().any(|(_, n)| managed_text(plan, &n));
     let (begin, end) = pick(text, ("r._ed=e;try{", "}finally{delete r._ed}"));
-    use crate::tx_wake::{HELD_EDITS, NOTE_EDIT, REPLAY_EDITS};
     // The door forwards the first navigation itself. Listen for it in the same phase as the
     // session, so the listener that wake installs cannot receive that event a second time.
     let tail = format!(
         "}}let api,aw=0;const dirty=new Map(),q=[],ac=new AbortController(),nv=globalThis.navigation,sig={{capture:1,signal:ac.signal}},\
 on=(t,e,f)=>t.addEventListener(e,f,sig),\
+stop=e=>{{e.preventDefault();e.stopPropagation();}},\
 inp='input,textarea,select',btn='button,[role=\"button\"],[role=\"tab\"],[role=\"checkbox\"],[role=\"switch\"],[role=\"radio\"]',\
 ev=(n,t)=>n.dispatchEvent(new Event(t,{{bubbles:1,cancelable:1}}));\
 function wake(){{if(aw)return api;aw=1;ac.abort();\
 {HELD_EDITS}\
 api=_boot(1,iu);\
-{REPLAY_EDITS}\
-for(const[k,t,e]of q.splice(0)){{if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;\
-if(k)ev(t,'submit');else if({button}t._door&&t._press)t._door(e);else t.{click};}}\
+{replay}\
 return api;}}\
 on(r,'pointerdown',e=>{{{warm}if(e.target?.closest?.('a,'+btn+','+inp+',label'))wake();}});\
 on(r,'focusin',e=>{{if(e.target?.matches?.(inp))wake();}});\
 on({key_target},'keydown',e=>{{{warm}if({key_test})wake();}});\
 const mk=e=>{{const t=e.target;if(t?.matches?.(inp)){{{NOTE_EDIT}{begin}wake();{end}}}}};\
 on(r,'input',mk);on(r,'change',mk);\
-on(r,'click',e=>{{const t=e.target?.closest?.(btn);if(!t||t.disabled||t.closest('a'))return;{toggle}e.preventDefault();e.stopPropagation();q.push([0,t,e]);wake();}});\
-on(r,'submit',e=>{{if(!e.target)return;e.preventDefault();e.stopPropagation();q.push([1,e.target,e]);wake();}});\
+on(r,'click',e=>{{const t=e.target?.closest?.(btn);if(!t||t.disabled||t.closest('a'))return;{toggle}wake();\
+if(!r.contains(t)||t.disabled||t.closest('[inert]'))stop(e);}});\
+on(r,'submit',e=>{{if(!e.target)return;stop(e);q.push([1,e.target]);wake();}});\
 sig.capture=0;if(nv){{\
 on(nv,'navigate',e=>{{if(aw||!r.isConnected||!e.canIntercept||e.hashChange||e.downloadRequest!==null||!/^push|replace$/.test(e.navigationType))return;\
 const a=e.sourceElement?.closest('a');if(a?.matches('{native}'))return;\
@@ -616,6 +617,7 @@ mod tests {
         let bytes = keydown.find("});").unwrap() + "});".len();
         assert!(bytes <= 88, "button-only keydown listener is {bytes} bytes");
         assert!(wrapped.contains("sig.capture=0;if(nv){on(nv,"));
+        assert!(!wrapped.contains("t.click()"));
         assert!(!wrapped.contains("const r=document.currentScript.parentElement;"));
         // Only a page whose router arrives with the first link intercepts it here. The browser
         // goes to the part that this link names. The commit places the others.
@@ -652,6 +654,7 @@ mod tests {
             "const r=document.body,iu=location.pathname+location.search;function _boot(_s,initUrl){"
         ));
         assert!(js_str.contains("_s||!startupBoundary(activate))activate();"));
+        assert!(js_str.contains("else t.click();"));
 
         let keys = contract::compile(
             r#"component App:

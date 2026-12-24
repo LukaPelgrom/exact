@@ -1454,8 +1454,10 @@ version = "0.1.0"
 dependencies = [
  "contract",
  "exact-operation",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

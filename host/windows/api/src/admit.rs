@@ -432,7 +432,10 @@ impl Report<'_> {
         };
         match ONLY.iter().find_map(drawn) {
             None if !ANY.contains(&style) => {
-                let message = format!("Windows does not draw the style `{name}` yet.");
+                let mut message = format!("Windows does not draw the style `{name}` yet.");
+                if matches!(style, StyleId::Rotate | StyleId::RotateAxis) {
+                    message.push_str(" Remove `rotate` from the Windows entry.");
+                }
                 return self.refuse(message, Some(site));
             }
             Some(false) => {

@@ -147,6 +147,51 @@ fn the_line_buffer_is_reused_up_to_seventeen_lines() {
     }
 }
 
+/// A column at its start asks a row without a width of its own for its content's.
+#[test]
+fn a_frame_that_answered_a_width_question_keeps_its_lists() {
+    let allocations = |width| {
+        let mut tree = SimpleTree::default();
+        let column = BoxStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Start,
+            ..Default::default()
+        };
+        let root = tree.insert(None, column);
+        let row = BoxStyle {
+            display: Display::Flex,
+            size: [width, LengthValue::Auto],
+            ..Default::default()
+        };
+        let row = tree.insert(Some(root), row);
+        for _ in 0..3 {
+            let item = BoxStyle {
+                size: [LengthValue::Px(10.); 2],
+                ..Default::default()
+            };
+            tree.insert(Some(row), item);
+        }
+        let mut job = LayoutReleases::default().into_job(1, 1, tree, make_registry(true));
+        // No answer holds in another environment.
+        let mut layout = |env| {
+            let space = ConstraintSpace {
+                available: [Available::Definite(px(100)), Available::MaxContent],
+                env: EnvRevision(env),
+                ..Default::default()
+            };
+            job.start(root, space, Solver::Flex).unwrap();
+            let poll = job.step(&mut Budget::new(u32::MAX));
+            assert!(matches!(poll, Poll::Done(_)));
+        };
+        (1..3).for_each(&mut layout);
+        measure(|| layout(3)).1
+    };
+    let asked = allocations(LengthValue::Auto);
+    // One for the question itself.
+    assert_eq!(asked, allocations(LengthValue::Px(50.)) + 1);
+}
+
 #[test]
 #[ignore = "release measurement"]
 fn bench_simple_flex_medium_allocs() {

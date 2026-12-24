@@ -306,7 +306,7 @@ fn height_sets_lines(
         None => {
             own.is_none()
                 && info.style.max_size[1] == LengthValue::Auto
-                && !has_percentage_minimum(tree, info.children)
+                && !percentages_shorten_items(tree, info.children)
         }
     }
 }

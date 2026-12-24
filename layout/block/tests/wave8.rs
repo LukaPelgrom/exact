@@ -32,9 +32,7 @@ impl MeasureLeaf for FixedTextLeaf {
         let char_w = 8;
         let max_w = (self.chars as i32) * char_w;
         let min_w = char_w * 4;
-        let used_w = known[0]
-            .map_or(max_w, |w| (w.raw() / 64).max(min_w))
-            .max(min_w);
+        let used_w = known[0].map_or(max_w, |w| w.raw() / 64).max(min_w);
         let lines = ((max_w + used_w - 1) / used_w).max(1);
         let h = lines * self.line_h;
         let nat_h = known[1].unwrap_or_else(|| u(h));
@@ -42,6 +40,7 @@ impl MeasureLeaf for FixedTextLeaf {
         Ok(LeafMetrics {
             size: [used_u, nat_h],
             has_natural_size: true,
+            compresses: false,
             contributions: [
                 MinMaxSizes {
                     min_content: u(min_w),

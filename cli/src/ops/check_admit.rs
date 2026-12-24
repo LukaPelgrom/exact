@@ -310,7 +310,13 @@ pub(super) fn push_admission_missing(
         // One rejected region template can contain several authored sites.
         let region = key == "regions.container" && !ranges.is_empty();
         let uses = occurrences(if region { ranges.len() } else { count });
-        let (msg, hint) = if host == "ios" && key == "handlers.event.paste" {
+        let (msg, hint) = if let Some(repair) =
+            exact_core_plan::native_tables::video_repair(key, host)
+        {
+            let message =
+                format!("The `{host}` player cannot apply this setting ({uses}). {repair}");
+            (message, Some(repair))
+        } else if host == "ios" && key == "handlers.event.paste" {
             let repair = format!("{} For attachments from Files, use a separate image picker (`input type=\"file\" accept=\"image/*\" change=picked`).", binding_repair(key).unwrap_or_default());
             let message = format!("iOS does not support `paste=` handlers ({uses}). {repair}");
             (message, Some(repair))

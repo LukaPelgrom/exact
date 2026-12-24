@@ -73,3 +73,112 @@ component App:
         refuse_rotation(&plan);
     }
 }
+
+#[test]
+fn continuous_rotation_selects_only_planar_presenters() {
+    use exact_core_link::{emit_android, emit_appkit, emit_uikit, plan_uses_android_transforms};
+    let source = r#"component App:
+  state distance = 0
+  view:
+    text "Photo" rotate=(distance * 5)
+"#;
+    for angle in ["(distance * 5)", "distance"] {
+        let p = contract::compile(&source.replace("(distance * 5)", angle)).unwrap();
+        assert!(plan_uses_android_transforms(&p));
+        for product in [
+            emit_uikit(&p, false, false, true, false),
+            emit_appkit(&p, false, false, true, false),
+            emit_android(&p),
+        ] {
+            let product = product.unwrap();
+            assert!(product.contains(".rotation_checks::<"));
+            assert!(!product.contains("PaintOp::rotation("));
+            assert!(!product.contains("parse_scalar_open"));
+        }
+        assert!(emit_uikit(&p, false, false, false, false).is_err());
+    }
+    let container = source
+        .replace("text \"Photo\"", "column")
+        .trim_end()
+        .to_owned()
+        + ":\n      text \"Photo\"\n";
+    let p = contract::compile(&container).unwrap();
+    assert!(emit_android(&p).unwrap_err().contains("rotate"));
+    for value in ["`${distance}deg`", "`x ${distance}deg`"] {
+        let p = contract::compile(&source.replace("(distance * 5)", value)).unwrap();
+        refuse_rotation(&p);
+        assert!(emit_appkit(&p, false, false, true, false).is_err());
+        assert!(emit_android(&p).is_err());
+    }
+}
+
+#[cfg(all(exact_native, not(exact_host_appkit)))]
+#[test]
+fn continuous_rotation_and_translation_share_each_mounted_sample() {
+    use super::*;
+    let source = r#"component App:
+  state distance = 0
+  state sides = [-1, 1]
+  action drag(next: number):
+    distance = next
+  view:
+    column:
+      for side in sides key=side:
+        text "Photo" translate=`${distance * side * 20}px 0px` rotate=(distance * side * 5)
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut s = boot(
+        &plan,
+        1,
+        Default::default(),
+        exact_core_plan::StyleColumn::Ios,
+    )
+    .unwrap();
+    for distance in [-2.5, -0.75, 0., 2.5] {
+        s.action(ActionsId(0), &[Value::Number(distance)]).unwrap();
+        for (i, side) in [(1, -1.), (2, 1.)] {
+            let row = s.reader().node_at(i).unwrap();
+            assert_eq!(
+                row.properties
+                    .style_choice(exact_schema::StyleId::RotateAxis as u16),
+                None
+            );
+            let reader = s.style_reader();
+            let paint = reader.paint(1, &row, [60., 20.]).unwrap();
+            let offset = distance as f32 * side;
+            assert_eq!(paint.translate, Some([offset * 20., 0.]));
+            assert_eq!(
+                paint.rotation.unwrap().transform(),
+                ([0., 0., 1.], offset * 5.)
+            );
+        }
+    }
+}
+
+#[cfg(all(exact_native, not(exact_host_appkit)))]
+#[test]
+fn continuous_rotation_refuses_overflow_before_publishing_the_pose() {
+    use super::*;
+    let p = contract::compile(
+        r#"component App:
+  state distance = 1
+  action drag(next: number):
+    distance = next
+  view:
+    text "Photo" translate=(distance > 1 ? "20px 0px" : "10px 0px") rotate=(distance * 5)
+"#,
+    )
+    .unwrap();
+    let mut session = boot(&p, 1, Default::default(), exact_core_plan::StyleColumn::Ios).unwrap();
+    for input in [f32::MAX as f64, f64::MAX] {
+        session
+            .action(ActionsId(0), &[Value::Number(input)])
+            .unwrap_err();
+        assert_eq!(session.slot(SlotsId(0)), Some(&Value::Number(1.)));
+        let row = session.reader().node_at(0).unwrap();
+        let reader = session.style_reader();
+        let pose = reader.paint(0, &row, [60., 20.]).unwrap();
+        assert_eq!(pose.translate, Some([10., 0.]));
+        assert_eq!(pose.rotation.unwrap().transform(), ([0., 0., 1.], 5.));
+    }
+}

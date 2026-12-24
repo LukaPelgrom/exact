@@ -549,10 +549,17 @@ if (nav.tabs[0][1].length !== originalHomeStackLen || nav.tabs[0][1][1][1] !== "
 
 #[test]
 fn p2_tx_lazy_and_tx_wake_skip_disabled_inert_clicks_and_restore_radio() {
-    // Build a large routed app that triggers tx_lazy and inspect + execute its wake() logic.
-    let mut source = String::from(
-        r#"routes nav:
-  home "/" render=build:
+    // Build large routed apps that trigger tx_lazy and inspect + execute their wake() logic.
+    // Documents of the same view share a longer script in a file. Only a page whose script is a
+    // file can hold a click.
+    let home = r#"top(nav).name == "home""#;
+    for (pages, shown, rows, held) in [(0, home, 320, 1), (4, "count >= 0", 640, 0)] {
+        let mut source = String::from("routes nav:\n");
+        for i in 0..pages {
+            source.push_str(&format!("  page{i} \"/page{i}\" render=build\n"));
+        }
+        source.push_str(&format!(
+            r#"  home "/" render=build:
     detail "/detail" render=request
 component App:
   state count = 0
@@ -565,81 +572,71 @@ component App:
   action follow(url: string):
     nav = go(nav, url)
   view:
-    main navigationKey=`${top(nav).id}` navigate=follow:
-      if top(nav).name == "home":
+    main navigationKey=`${{top(nav).id}}` navigate=follow:
+      if {shown}:
         button("Inc", press=inc)
         button("GoDetail", press=goDetail)
         if open:
-          text `${count}`
+          text `${{count}}`
         link href="/detail":
           text "Detail"
-"#,
-    );
-    for i in 0..320 {
-        source.push_str(&format!(
-            "        if open:\n          text `Padding row {i} count=${{count}} to exceed the 24 KiB tx_lazy inline threshold cleanly with plenty of bytes`\n"
+"#
         ));
+        for i in 0..rows {
+            source.push_str(&format!(
+                "        if open:\n          text `Padding row {i} count=${{count}} to exceed the 24 KiB tx_lazy inline threshold cleanly with plenty of bytes`\n"
+            ));
+        }
+        source.push_str("      else:\n        text \"Detail page\"\n");
+        let (_tmp, req) = fixture(&source);
+        let env = build(&req);
+        assert_eq!(env.exit_code, 0, "{:?}", env.findings);
+        let mut door = fs::read_to_string(req.out.join("index.html")).unwrap();
+        if pages > 0 {
+            let (_, src) = door.split_once("<script defer src=\"/").unwrap();
+            let (src, _) = src.split_once('"').unwrap();
+            door = fs::read_to_string(req.out.join(src)).unwrap();
+        }
+        skips_and_restores(&door, held);
     }
-    source.push_str("      else:\n        text \"Detail page\"\n");
-    let (_tmp, req) = fixture(&source);
-    let env = build(&req);
-    assert_eq!(env.exit_code, 0, "{:?}", env.findings);
-    let html = fs::read_to_string(req.out.join("index.html")).unwrap();
-    assert!(
-        html.contains("n.type==='checkbox'||n.type==='radio'"),
-        "tx_lazy must restore both checkbox and radio inputs via .checked"
-    );
-    assert!(
-        html.contains("if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;"),
-        "tx_lazy must skip replaying clicks onto disabled or inert controls"
-    );
+}
 
-    // The module that wakes a split page holds and replays input the same way.
-    let tx_wake_src =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tx_wake.rs")).unwrap();
-    assert!(tx_wake_src.contains("n.type==='checkbox'||n.type==='radio'"));
-    assert!(tx_wake_src.contains("if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;"));
-
-    // Run the page's own replay against stand-in elements:
-    // 1. Clicking button A disables button B (and marks container C inert); held clicks on B and C are skipped.
-    // 2. A field changed before wake keeps `.checked` or `.value`, and its session hears every
-    //    event the field received. A checkbox can have its handler on `input` or on `change`.
-    // 3. A field whose value the session already holds is not reported again.
-    // 4. The event that wakes the page reaches its field by itself and is not sent again.
-    let (_, wake) = html.split_once("aw=1;ac.abort();").unwrap();
+/// The queue uses 0 for a held click and 1 for a held submit.
+fn skips_and_restores(door: &str, held: u8) {
+    // The first action makes the three remaining controls unavailable.
+    // Field edits replay once unless the session already has the value or
+    // the original event is still on its way to the field.
+    let (_, wake) = door.split_once("aw=1;ac.abort();").unwrap();
     let (wake, _) = wake.split_once("return api;}").unwrap();
     let script = [
+        &format!("const held = {held};"),
         r#"
 const r = {
   contains(n) { return n.connected !== false; },
 };
 let inertActive = false;
 const events = [];
-const btnA = {
+const control = (act, closest = () => null) => ({
   connected: true,
   disabled: false,
+  closest,
   _press: true,
-  closest: () => null,
-  _door() {
-    events.push("A");
-    btnB.disabled = true;
-    inertActive = true;
-  },
-};
-const btnB = {
-  connected: true,
-  disabled: false,
-  _press: true,
-  closest: () => null,
-  _door() { events.push("B-LEAKED"); },
-};
-const btnC = {
-  connected: true,
-  disabled: false,
-  _press: true,
-  closest: (sel) => (sel === "[inert]" && inertActive ? {} : null),
-  _door() { events.push("C-LEAKED"); },
-};
+  _door() { throw new Error("Calling the action directly skips the browser's button command"); },
+  click() { if (held === 0) act(); },
+  dispatchEvent(ev) { if (held === 1 && ev.type === "submit") act(); },
+});
+const btnA = control(() => {
+  events.push("A");
+  btnB.disabled = true;
+  inertActive = true;
+  btnD.connected = false;
+});
+const btnB = control(() => events.push("B-LEAKED"));
+const btnC = control(
+  () => events.push("C-LEAKED"),
+  (sel) => (sel === "[inert]" && inertActive ? {} : null),
+);
+const btnD = control(() => events.push("D-LEAKED"));
 const field = (type, value, checked, model) => ({
   type, value, checked, model,
   heard: [],
@@ -659,7 +656,7 @@ const dirty = new Map([
   [known, received("input")],
   [waking, new Map([["input", { type: "input", eventPhase: 1 }]])],
 ]);
-const q = [[0, btnA, {}], [0, btnB, {}], [0, btnC, {}]];
+const q = [btnA, btnB, btnC, btnD].map(control => [held, control, {}]);
 const ev = (n, t) => n.dispatchEvent({ type: t });
 const iu = "/";
 let api;
@@ -681,7 +678,7 @@ if (text.heard.join(",") !== "input") throw new Error(`text heard ${text.heard}`
 if (known.heard.length) throw new Error(`the session already had this value: ${known.heard}`);
 if (waking.checked !== true) throw new Error("the waking field was not restored");
 if (waking.heard.length) throw new Error(`the waking event was sent again: ${waking.heard}`);
-if (events.join(",") !== "A") throw new Error(`unexpected replayed clicks: ${events.join(",")}`);
+if (events.join(",") !== "A") throw new Error(`unexpected replayed actions: ${events.join(",")}`);
 "#,
     ]
     .concat();
@@ -875,10 +872,22 @@ fn p2_dynamic_asset_sources_ignores_unrelated_ui_text_literals() {
 
 #[test]
 fn p2_auth_js_expires_stale_leave_fence_and_caps_commit_refused_retries() {
+    // Publish the cookie session so the test runs the same transport as the page.
+    let (_tmp, req) = fixture(
+        r#"type Account = { state: string }
+component App:
+  resource account = exactAccount() as shape Account
+  view:
+    text account.state
+"#,
+    );
+    write(&req.app, "app.json", include_str!("auth-cookie/app.json"));
+    let result = build(&req);
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+    let page = fs::read_to_string(req.out.join("index.html")).unwrap();
+    let auth = &page[page.find("const accountApp=").unwrap()..page.find("function turn(").unwrap()];
     let script = r#"
-import { readFileSync } from "node:fs";
-
-const authJs = readFileSync("./web/src/auth.js", "utf8");
+const authJs = AUTH_JS;
 function makeAuth({ turnResult = "Accepted", seed = [] } = {}) {
   const timers = [];
   let nextTimer = 1;
@@ -896,15 +905,7 @@ function makeAuth({ turnResult = "Accepted", seed = [] } = {}) {
   const resources = [{ value: { state: "signed-out", subject: "", error: "" }, gate: () => true, decode: v => v }];
   const mutations = [{ value: null, active: [], waiting: [], due: Infinity, next: Infinity, stalled: null }];
   class MockBC { constructor() {} postMessage() {} close() {} }
-  const src = authJs
-    .replace("/*account.app*/''", "'dev.exact.test'")
-    .replace("/*account.issuer*/''", "'https://issuer.test'")
-    .replace("/*account.session*/''", "'/auth/session'")
-    .replace("/*account.rows*/[]", "[0]")
-    .replace("/*account.scoped*/[]", "[]")
-    .replace("/*account.sign-in*/-1", "0")
-    .replace("/*account.sign-out*/-1", "1")
-    .replace(seed[0] ?? "/*no seed*/", seed[1]);
+  const src = authJs.replace(seed[0] ?? "/*no seed*/", seed[1]);
   if (seed.length && authJs.split(seed[0]).length !== 2) throw new Error("the seed's anchor");
   let curResult = turnResult;
   let turnCalls = 0;
@@ -1013,7 +1014,7 @@ for (const seed of [
   if (await yielded(seed) === "1,0,true,error") throw new Error("seed not refused: " + seed[0]);
 }
 "#;
-    run_bun(script);
+    run_bun(&script.replace("AUTH_JS", &serde_json::to_string(auth).unwrap()));
 }
 
 /// A press that sends an account POST fences before its turn ends. When the turn is refused
@@ -1193,12 +1194,9 @@ component NotFound
     let win_start = html
         .find("const routeWinPolicies=")
         .expect("routeWinPolicies");
-    let win_rest = &html[win_start..];
-    let win_end = win_rest
-        .find("try{routeWinBc?.postMessage({type:'focus',key:name});}catch{}}")
-        .expect("end of routeOpenWindow")
-        + "try{routeWinBc?.postMessage({type:'focus',key:name});}catch{}}".len();
-    let win_code = &win_rest[..win_end];
+    let (win_code, _) = html[win_start..]
+        .split_once("function patch(")
+        .expect("patch");
 
     let script = format!(
         r#"
@@ -1220,7 +1218,7 @@ const window = {{
   }},
   focus() {{}},
 }};
-const routeAuthGen = "0";
+const routeAuthGen = "0", browserCommands = null;
 const routeURL = (raw) => ({{ row: {{ name: "item" }}, url: raw, fragment: "" }});
 function urlDecode(s) {{ return decodeURIComponent(s); }}
 function urlEncode(s) {{ return encodeURIComponent(s); }}

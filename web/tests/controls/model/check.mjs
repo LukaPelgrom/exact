@@ -13,17 +13,18 @@ import { WALK, random, step } from './walks.mjs';
 
 // A plan pays for a part only when one of its controls needs it (LLP 1172.011.000 §7). `needs` is
 // what one control brings, from its own facts and whether any turn can run; a page ships the
-// union. A control: `{ kind, bound, constant, on: [...], form }`.
+// union. A control: `{ kind, bound, constant, moves, on: [...], form }`; `moves` is a place in the page that can change.
 const TEXT = (c) => (c.kind ?? 'text') === 'text';
 const reads = (c) => (c.on ?? []).some((e) => e === 'input' || e === 'change');
+const chooses = (c) => c.bound === true || c.kind === 'select' && c.moves === true || (c.on ?? []).some((e) => ['input', 'change', 'press'].includes(e));
 // A page links the writer when one of its controls writes: a reader, a bound text field where a turn can run, or a
-// bound or handled discrete control. An unread bound text field is readonly only there, or in a window, which
+// bound, handled or moving discrete control (`chooses`). An unread bound text field is readonly only there, or in a window, which
 // rebuilds its rows (the markup's own decision).
-export const controlled = (plan) => plan.controls.some((c) => TEXT(c) ? reads(c) || (c.bound === true && plan.turns) : c.bound === true || (c.on ?? []).some((e) => ['input', 'change', 'press'].includes(e)));
+export const controlled = (plan) => plan.controls.some((c) => TEXT(c) ? reads(c) || (c.bound === true && plan.turns) : chooses(c));
 export function needs(c, turns, writes = controlled({ controls: [c], turns })) {
   const on = new Set(c.on ?? []), reader = on.has('input') || on.has('change'), bound = c.bound === true;
-  if (!(bound || on.size)) return [];                       // the platform's alone
-  if (TEXT(c) && !bound && !reader && (c.constant || !writes)) return [];
+  // The platform's alone (§7). A text field with no value and a handler is managed only where the page links the writer.
+  if (!(TEXT(c) ? bound || reader || on.size && !c.constant && writes : chooses(c))) return [];
   const out = [];
   if (bound && turns) out.push('writer');                   // the record and moment 1
   if (on.size) out.push('settle');                          // moment 2
@@ -41,6 +42,8 @@ const selections = [
   ['a page with no control ships nothing', { controls: [], turns: true }, []],
   ['a constant control with no handler ships nothing', { controls: [{ constant: true }, { kind: 'checkbox', constant: true }], turns: true }, []],
   ['a key handler on a constant field adds no control work beside a bound field', { controls: [{ constant: true, on: ['key'] }, { bound: true }], turns: true }, ['readonly', 'writer']],
+  ['a key handler on a constant checkbox adds no control work beside a bound field', { controls: [{ kind: 'checkbox', constant: true, on: ['key'] }, { bound: true }], turns: true }, ['readonly', 'writer']],
+  ['a press handler on a constant checkbox settles it', { controls: [{ kind: 'checkbox', constant: true, on: ['press'] }], turns: true }, ['settle']],
   ['a page whose every edit an input reader takes keeps no offer', { controls: [{ bound: true, on: ['input'] }, { kind: 'checkbox', bound: true, on: ['input'] }], turns: true }, ['composition', 'early', 'hold', 'settle', 'writer']],
   ['a bound field on a route with no local turn ships no writer and stays editable', { controls: [{ bound: true }], turns: false }, []],
   ['an unread bound field in a window stays readonly with no turn', { controls: [{ bound: true, windowed: true }], turns: false }, ['readonly']],

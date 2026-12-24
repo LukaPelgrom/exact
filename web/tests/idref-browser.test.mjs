@@ -9,6 +9,7 @@ import attributes from './fixtures/idref-attributes.json';
 
 const root = resolve(import.meta.dir, '../..');
 const modes = ['release', 'development'];
+const delays = new Map();
 let temp, browser, server, send, publisher, publication = 0;
 
 async function publish(mode, source, style, data) {
@@ -38,11 +39,19 @@ beforeAll(async () => {
   server = Bun.serve({
     hostname:'127.0.0.1',
     port:0,
-    fetch(request) {
+    async fetch(request) {
       const url = new URL(request.url);
       // Route links use the publisher's canonical paths. Associate each direct
       // entry with its publication through the host, without rewriting HTML.
-      const file = join(temp, url.hostname.split('.')[0], url.pathname, 'index.html');
+      const name = url.hostname.split('.')[0];
+      const path = join(temp, name, url.pathname);
+      const region = url.pathname.startsWith('/regions/');
+      const delay = region && delays.get(name);
+      if (delay) {
+        delay.requested.resolve();
+        await delay.release.promise;
+      }
+      const file = region ? path : join(path, 'index.html');
       if (!existsSync(file)) return new Response(null, {status:404});
       const headers = {'cache-control':'no-store'};
       if (url.searchParams.has('cold')) headers['content-security-policy'] = "script-src 'none'";
@@ -66,11 +75,11 @@ async function evaluate(expression) {
   return value.result.value;
 }
 
-async function open(out, {path = '/', cold = false, ready = 'true'} = {}) {
+async function open(out, {path = '/', cold = false, ready = 'true', state = 'complete'} = {}) {
   const address = `http://${basename(out)}.localhost:${server.port}${path}${cold ? '?cold' : ''}`;
   await send('Page.navigate', {url:address});
   await fixtureReady({evaluate}, address,
-    `location.href===${JSON.stringify(address)}&&document.readyState==='complete'&&(${ready})`);
+    `location.href===${JSON.stringify(address)}&&document.readyState==='${state}'&&(${ready})`);
 }
 
 const query = id => `document.querySelector('[data-testid="${id}"]')`;
@@ -120,6 +129,119 @@ component Chart(bars: number[]):
     expect(await evaluate(`Array.from(${selector}).every((node, index) => node === chartRows[index])`)).toBe(true);
   }
 });
+
+async function firstPressPage(target, {shared = false, record = false, svg = false} = {}) {
+  // Four routes with the same large view share a deferred script. A menu needs
+  // the inline keyboard helper. The other pages fetch their script on demand.
+  const each = line => Array.from({length:shared ? 140 : 70}, (_, i) => line(i)).join('\n');
+  const command = target === 'dialog' ? 'commandfor="box" command="show-modal"' : 'popovertarget="box"';
+  const box = target === 'dialog' ? 'dialog id="box" aria-label="Sort"'
+    : 'column id="box" popover="auto"' + (target === 'menu' ? ' role="menu"' : '');
+  const star = 'svg role="button" aria-label="Star" width=44 height=44 testId="star"';
+  const drawing = svg === 'nested' ? `column role="button" aria-label="Card" press=hear:
+        ${star}:
+          circle cx=22 cy=22 r=20` : `${star} press=hear:
+        circle cx=22 cy=22 r=20`;
+  const controls = `      ${svg ? drawing : ''}
+      button "Sort" ${command} press=hear testId="open"
+      ${box}:
+        button "Name"
+        button "Date"
+      text \`\${heard}\` testId="heard"
+${record ? '      text detail.toString() testId="detail"' : ''}
+${each(i => `      button "Add" press=add${i}\n      text \`Item ${i}: \${n${i}}\``)}`;
+  return accepted(await publish('release', `routes nav:
+  home "/" render=build
+  about "/about" render=build
+${shared ? '  next "/next" render=build\n  last "/last" render=build' : ''}
+component App:
+  state heard = 0
+${each(i => `  state n${i} = ${i}`)}
+${record ? `  state detail = -1
+  action hear(e: MouseEvent):
+    detail = e.detail` : '  action hear:'}
+    heard = heard + 1
+  action follow(url: string):
+    nav = go(nav, url)
+${each(i => `  action add${i}:\n    n${i} = n${i} + 1`)}
+  view:
+    column navigationKey=\`\${top(nav).id}\` navigate=follow:
+${shared ? controls : `      if top(nav).name == "home":
+${controls.replace(/^/gm, '  ')}
+      if top(nav).name == "about":
+${each(i => `        text "Line ${i} of this page"`)}`}
+`));
+}
+
+const opened = target => `document.getElementById('box').matches('${target === 'dialog' ? ':modal' : ':popover-open'}')`;
+const heard = `${query('heard')}.textContent`;
+
+for (const target of ['popover', 'dialog', 'menu']) {
+  test(`the first press opens the ${target} and runs the action once`, async () => {
+    await open(await firstPressPage(target));
+    expect(await evaluate(active('open')), 'the page has not started').toBe(false);
+    const synchronous = await evaluate(`${query('open')}.click(); ${active('open')}`);
+    expect(synchronous).toBe(target === 'menu');
+    await fixtureReady({evaluate}, target, active('open'));
+    expect(await evaluate(heard)).toBe('1');
+    expect(await evaluate(opened(target))).toBe(true);
+  }, 30000);
+}
+
+for (const shared of [false, true]) {
+  const script = shared ? 'shared script' : 'script fetched on demand';
+  for (const svg of [false, 'direct', 'nested']) {
+    const input = svg ? `a ${svg} SVG press and the next button press` : 'a button press with its click count';
+    test(`the ${script} replays ${input}`, async () => {
+      const target = svg ? 'popover' : 'dialog';
+      const out = await firstPressPage(target, {shared, svg, record:!svg});
+      const requested = Promise.withResolvers(), release = Promise.withResolvers();
+      delays.set(basename(out), {requested, release});
+      try {
+        await open(out, {state:shared ? 'interactive' : 'complete'});
+        expect(await evaluate(`!!document.querySelector('script[defer][src^="/regions/"]')`)).toBe(shared);
+        const point = await evaluate(`(() => {
+          const b = ${query(svg ? 'star' : 'open')}.getBoundingClientRect();
+          return {x:b.x+b.width/2, y:b.y+b.height/2, button:'left', clickCount:1};
+        })()`);
+        await send('Input.dispatchMouseEvent', {type:'mousePressed', ...point});
+        await requested.promise;
+        await send('Input.dispatchMouseEvent', {type:'mouseReleased', ...point});
+        if (svg) await click('open');
+        expect(await evaluate(`[${heard}, ${opened(target)}, ${active('open')}]`)).toEqual(['0',false,false]);
+      } finally {
+        delays.delete(basename(out));
+        release.resolve();
+      }
+      await fixtureReady({evaluate}, script, active('open'));
+      expect(await evaluate(heard)).toBe(svg ? '2' : '1');
+      expect(await evaluate(opened(target))).toBe(true);
+      if (!svg) expect(await evaluate(`${query('detail')}.textContent`)).toBe('1');
+    }, 30000);
+  }
+}
+
+test('inline startup cancels a click if the button becomes unavailable', async () => {
+  const out = await firstPressPage('menu');
+  for (const change of ['button.remove()', 'button.disabled=true', 'button.parentElement.inert=true']) {
+    await open(out, {ready:`!!${query('open')} && !${query('open')}.onclick`});
+    // Change the button as startup retires the early click recorder.
+    const result = await evaluate(`(() => {
+      const button = ${query('open')};
+      let click, reached = false;
+      document.addEventListener('click', e => click = e, {capture:true,once:true});
+      button.addEventListener('click', () => reached = true);
+      Object.defineProperty(document.body, 'onclick', {configurable:true, set(fn) {
+        delete this.onclick;
+        this.onclick = fn;
+        ${change};
+      }});
+      button.click();
+      return [click.defaultPrevented, reached, ${heard}, ${opened('menu')}];
+    })()`);
+    expect(result, change).toEqual([true,false,'0',false]);
+  }
+}, 30000);
 
 const panes = ['one', 'two', 'three', 'four'];
 function paneApp({route = true, alert = true, prefixes = panes, reference = '\`${prefix}-confirmation\`'} = {}) {

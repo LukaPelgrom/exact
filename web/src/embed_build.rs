@@ -188,6 +188,12 @@ fn sanitize_embed_body(
     Ok(js)
 }
 
+// A script running inside a shadow tree has no document.currentScript.
+pub(crate) fn fragment_root(id: &str) -> String {
+    let host = crate::resource::quote(id);
+    format!("document.currentScript?.parentElement??document.getElementById({host}).shadowRoot")
+}
+
 /// Format a `--fragment` HTML snippet with its scoped stylesheet.
 pub(crate) fn fragment_document(
     root: &str,
@@ -245,6 +251,12 @@ r.exactDestroy=()=>{routeEmbedAc.abort();};"
         adapter.push_str(&crate::press_haptic::install("r,routeEmbedAc.signal"));
     }
 
+    let form_ref = if crate::control::submit::needed(plan) {
+        adapter.push_str(&crate::control::submit::install(true));
+        ",'form'"
+    } else {
+        ""
+    };
     let navigate_body = if plan.router.is_some() {
         "if(typeof turn==='function'&&typeof routeMove==='function'){turn(()=>{nav=routeMove('open',nav,String(url||'/'));});}else if(typeof routeURL==='function'&&typeof patch==='function'){const d=routeURL(String(url||'/'),true);nav=[0,d.row.name,d.url,'',[],d.fragment||''];patch(r,view());}"
     } else {
@@ -271,7 +283,7 @@ const __SHADOW_CSS={shadow_css_json};\n\
 const __LIGHT_CSS={light_css_json};\n\
 const __INITIAL_HTML={initial_html_json};\n\
 const __APP_HASH={app_hash_json};\n\
-const __IDREF_ATTRS=new Set(['aria-controls','aria-labelledby','aria-describedby','aria-activedescendant','popovertarget','commandfor','for']);\n\
+const __IDREF_ATTRS=new Set(['aria-controls','aria-labelledby','aria-describedby','aria-activedescendant','popovertarget','commandfor','for'{form_ref}]);\n\
 export function mount(host,opts={{}}){{\n\
   const {{initialUrl='/',shadow=true,storageKey,signal}}=opts;\n\
   const routeEmbedInitUrl=String(initialUrl||'/');\n\

@@ -39,9 +39,10 @@ build says the added route needs build-time rendering, add
 entry named `notfound`.
 
 `--fragment left` writes content for an existing element with `id="left"`.
-Insert `index.html` inside that element. The fragment emits no ids, head or
-document shell. Its host typography is scoped with `@scope (#left)`. Authored
-styles belong to the emitted elements. A second mount gets a different root id.
+Insert `index.html` inside that element. The fragment omits the host element,
+head and document shell. Its host typography is scoped with `@scope (#left)`.
+Authored styles belong to the emitted elements. Build each mount with a
+different root id so generated login form ids stay unique.
 
 For a browser test, build a standalone page with `--dev --test-hooks`.
 The page exposes its data and lets the runner replace replies. Serve it only

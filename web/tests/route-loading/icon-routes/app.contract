@@ -1,0 +1,52 @@
+// The first press switches two images between an SVG and an HTML image.
+// Each press adds its control's letter.
+routes nav:
+  home "/" render=build
+  item "/items/:id" render=build pages=["one", "two"]
+
+component Icons:
+  state presses = ""
+  state shown = true
+  action add(letter: string):
+    presses = presses + letter
+  action swap:
+    presses = presses + "w"
+    shown = !shown
+  view:
+    column:
+      button aria-label="Add" press=add("a") testId="add":
+        image (presses == "" ? "symbol:icon.plus" : "symbol:icon.minus") alt="" width="24px" height="24px"
+      button aria-label="Photo" press=add("f") testId="photo":
+        image (presses == "" ? "symbol:icon.plus" : "/photo.svg") alt="" width="24px" height="24px"
+      button aria-label="Symbol" press=add("y") testId="symbol":
+        image (presses == "" ? "/photo.svg" : "symbol:icon.minus") alt="" width="24px" height="24px"
+      svg role="button" aria-label="Star" press=add("s") testId="star" width="48px" height="24px" viewBox="0 0 48 24":
+        path d="M2 2h32v20H2z" fill="black"
+        foreignObject x=36 width=12 height=24:
+          button aria-label="Note" press=add("n") testId="note" width="12px" height="24px"
+      image (presses == "" ? "symbol:icon.plus" : "symbol:icon.minus") role="button" alt="Own" press=add("o") testId="own" width="24px" height="24px"
+      column role="button" aria-label="Card" press=add("c") testId="card":
+        image (presses == "" ? "symbol:icon.plus" : "symbol:icon.minus") alt="" width="24px" height="24px"
+        text "Inner" role="checkbox" aria-checked=(presses != "") aria-label="Inner" press=add("i") testId="inner"
+      button aria-label="Later" press=add("l") testId="later":
+        image "symbol:close" alt="" width="24px" height="24px"
+      button aria-label="Disabled" press=add("d") testId="disabled":
+        image "symbol:close" alt="" width="24px" height="24px"
+      Badge():
+        text "Outside"
+      button appearance="none" aria-label="Badge" press=add("b") testId="badge":
+        Badge():
+          image "symbol:close" alt="" width="24px" height="24px"
+      button "Plain" press=add("p") testId="plain"
+      button "Swap" press=swap testId="swap"
+      if shown:
+        button aria-label="Extra" press=add("x") testId="extra" width="48px" height="24px"
+        image (presses == "" ? "symbol:icon.plus" : "symbol:icon.minus") role="button" alt="More" press=add("m") testId="more" width="24px" height="24px"
+      link "One" href="/items/one"
+      text presses testId="presses"
+
+component Badge:
+  slot
+  view:
+    row:
+      children

@@ -964,6 +964,7 @@ fn uikit_rotation_selects_the_last_literal_override() {
 fn uikit_rotation_selects_only_the_presenters_that_can_publish_a_row() {
     for (attrs, transform, gesture) in [
         (r#"rotate="none""#, false, false),
+        ("rotate=(distance * 5)", true, false),
         (r#"rotate="x 0deg""#, false, false),
         (r#"rotate=(idle ? "none" : "0deg")"#, false, false),
         (r#"rotate="x 45deg""#, true, false),
@@ -973,7 +974,7 @@ fn uikit_rotation_selects_only_the_presenters_that_can_publish_a_row() {
         (r#"gesture=spec rotate="none" scale=2"#, true, true),
     ] {
         let plan = contract::compile(&format!(
-            "component App:\n  state spec: string? = none\n  state idle = false\n  view:\n    view {attrs}\n"
+            "component App:\n  state spec: string? = none\n  state idle = false\n  state distance = 0\n  view:\n    view {attrs}\n"
         ))
         .unwrap();
         assert!(style_refusals(&plan).is_empty(), "{attrs}");

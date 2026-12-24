@@ -89,6 +89,21 @@ test('decoding retained commands again is refused by the same work bound', async
     s.d.free();
   }
 });
+test('a retained layout rejects a changed command or checksum before replay', async () => {
+  const bytes = fixture(8, 1);
+  for (const at of [16, bytes.length - 1]) {
+    const s = setup();
+    try {
+      await s.submit(1n, bytes);
+      const changed = bytes.slice();
+      changed[at] ^= 1;
+      const replies = await s.submit(2n, changed);
+      assert.match(replies[0].body.refusal?.reason ?? '', /checksum mismatch/);
+      assert.equal(s.uploads.length, 1);
+      assert.equal(s.draws(), 8);
+    } finally { s.d.free(); }
+  }
+});
 test('an intervening external frame invalidates retained handle references', async () => {
   const s = setup(); await s.submit(1n, fixture(8, 1));
   s.d.submit_bytes(2n, encodeFrame({ commands: [{ name: 'Destroy', kind: { name: 'Buffer' }, handle }], bytes: new Uint8Array() }));

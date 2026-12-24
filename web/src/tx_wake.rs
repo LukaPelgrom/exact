@@ -160,13 +160,26 @@ pub(crate) const NOTE_EDIT: &str = "(dirty.get(t)??dirty.set(t,new Map()).get(t)
 /// Reads the fields before the session replaces their values.
 pub(crate) const HELD_EDITS: &str = "const vs=[...dirty].map(([n,k])=>{const p=n.type==='checkbox'||n.type==='radio'?'checked':'value';return[n,k,p,n[p]];});dirty.clear();";
 
-/// Gives each field its value back. A session that does not hold that value yet gets the events
-/// the field received. The event that woke the page can still be on its way to the field, and
-/// is not sent twice.
-pub(crate) const REPLAY_EDITS: &str = "for(const[n,k,p,v]of vs){if(!r.contains(n))continue;if(n[p]!==v)n[p]=v;if(n.model!==v)for(const[t,e]of k)e.eventPhase||ev(n,t);}";
+/// Restore edits before the actions that read them. An event still on its way to a field
+/// needs no replay. A cancelled click needs the browser to run the button's command too.
+const REPLAY: &str = "for(const[n,k,p,v]of vs){if(!r.contains(n))continue;if(n[p]!==v)n[p]=v;if(n.model!==v)for(const[t,e]of k)e.eventPhase||ev(n,t);}\
+for(const[k,t,e]of q.splice(0)){if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;\
+/*deliver*/}";
+
+// Inline startup can let a click finish. Only a script that arrives later holds clicks.
+pub(crate) fn replay(plan: &Plan, held_clicks: bool) -> String {
+    use crate::projection::props::artwork::pressed;
+    let delivery = if held_clicks {
+        let dispatch = plan.takes_mouse_record() || pressed(plan).target;
+        let click = crate::active::events::replay_click(dispatch);
+        format!("if(k)ev(t,'submit');else t.{click};")
+    } else {
+        "ev(t,'submit');".into()
+    };
+    REPLAY.replace("/*deliver*/", &delivery)
+}
 
 fn build_wake_door(plan: &Plan) -> String {
-    let mouse = plan.takes_mouse_record();
     let script = "(()=>{const s=document.currentScript,r=s.parentElement,iu=location.pathname+location.search;s.remove();\
 async function verifiedRegion(p,i){if(!('integrity'in Request.prototype))throw Error('SRI');\
 const q=await fetch('/'+p,{integrity:i,mode:'same-origin'});\
@@ -185,8 +198,6 @@ const wake=()=>api?Promise.resolve(api):load().then(fn=>{if(api)return api;aw=1;
 /*held*/\
 api=fn(r,verifiedRegion,iu);\
 /*replay*/\
-for(const[k,t,e]of q.splice(0)){if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;\
-if(k)ev(t,'submit');else if(t._door&&t._press)t._door(e);else t./*click*/;}\
 return api;});\
 on(r,'pointerdown',e=>{/*out*/if(e.target?.closest?.('a,'+btn+','+inp))load().catch(()=>{});});\
 on(r,'focusin',e=>{if(e.target?.matches?.(inp))load().catch(()=>{});});\
@@ -205,10 +216,9 @@ on(nv,'currententrychange',e=>{if(!aw&&e.navigationType==='traverse')wake().then
 })();";
     let script = script
         .replace("/*held*/", HELD_EDITS)
-        .replace("/*replay*/", REPLAY_EDITS)
+        .replace("/*replay*/", &replay(plan, true))
         .replace("/*note*/", NOTE_EDIT)
         .replace("/*native-link*/", crate::routes::NATIVE_LINK)
-        .replace("/*click*/", crate::active::events::replay_click(mouse))
         .replace("/*out*/", &external_guard(plan, "e.target?.closest?.('a')"))
         .replace("/*external*/", &external_guard(plan, "a"))
         .replace("/*scroll*/", &crate::route_scroll::link_scroll(plan, "u"))

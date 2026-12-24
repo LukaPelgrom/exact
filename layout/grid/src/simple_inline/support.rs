@@ -851,7 +851,7 @@ pub(super) fn upper_min_content_inline(
     for &ch in kids {
         let cinfo = tree.node_info(ch);
         let cs = cinfo.style;
-        if cs.display == Display::None || cs.position == Position::Absolute {
+        if cs.display == Display::None || !in_flow(cs) {
             continue;
         }
         if one_column && cs.grid_item.placement[0] != [GridLine::Auto; 2] {
@@ -941,7 +941,7 @@ pub(super) fn exact_intrinsic_inline(
     let (mut min_acc, mut max_acc, mut count) = (0i64, 0i64, 0usize);
     for &ch in kids {
         let cs = tree.style(ch);
-        if cs.display == Display::None || cs.position == Position::Absolute {
+        if cs.display == Display::None || !in_flow(cs) {
             continue;
         }
         if cs.uses_intrinsic_keyword(0)

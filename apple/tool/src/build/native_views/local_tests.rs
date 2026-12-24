@@ -162,7 +162,9 @@ component App:
     .unwrap();
     let plan = contract::compile_path(&entry).unwrap();
     let local = ios(&plan, root).unwrap();
-    assert!(local.providers[0].bindings.contains("AsyncStream<String>"));
+    let bindings = &local.providers[0].bindings;
+    assert!(bindings.contains("AsyncStream<String>"));
+    assert!(!bindings.contains("ExactLatestSamples"));
     assert_eq!(
         local.provider_archives(root),
         [root.join("libLocalFirst.a")]
@@ -427,6 +429,7 @@ let package = Package(name:"TwoReader", products:[.library(name:"TwoReader",targ
                 "{READING_TYPES}type Task = {{ title: string }}
 type Row = {{ id: int, exactCheckedIntegers: boolean }}
 type Deadline = {{ due: number?, day: string }}
+type WordPage = {{ rows: Row[], payload: bytes }}
 type exactCheckedIntegers = {{ encoder: int, fields: int, checked: int }}
 module:
   requires media.camera
@@ -440,6 +443,7 @@ module:
   async exactCheckedIntegers(exactCheckedIntegers: exactCheckedIntegers) -> int
   value self: string
   stream init: Task latest-value
+  stream words: WordPage latest-value
   view tap-view:
     prop class: string
     event import(value: string)
@@ -481,27 +485,6 @@ import LocalTwo
 import enum ExactModules.ModuleCallError
 import struct ExactModules.CallContext
 typealias SceneNativeEvent = ExactNativeAction
-@MainActor final class SessionView: NSView {
-    let session = UnsafeMutableRawPointer(bitPattern: 1)
-    func take() { fatalError("reply after retirement") }
-}
-func exact_app_modules_take(
-    _ session: UnsafeMutableRawPointer, _ owner: UnsafeMutableRawPointer,
-    _ activated: Bool,
-    _ issue: (UnsafeMutableRawPointer?, UInt64, UInt64, UInt64, UInt64, Bool, UInt32, UInt32,
-              UnsafePointer<UInt8>?, Int, UnsafePointer<UInt8>?, Int) -> Void,
-    _ cancel: (UnsafeMutableRawPointer?, UInt64) -> Void
-) {
-    let name: StaticString = "local/one.read"
-    let args: StaticString = #"{"default":"retired"}"#
-    issue(owner, 42, 1, 1, 1, false, 0, 0, name.utf8Start, name.utf8CodeUnitCount,
-          args.utf8Start, args.utf8CodeUnitCount)
-}
-func exact_app_modules_live(_ session: UnsafeMutableRawPointer, _ id: UInt64) -> Bool { false }
-func exact_app_modules_publish(_ session: UnsafeMutableRawPointer, _ id: UInt64,
-    _ data: UnsafePointer<UInt8>?, _ size: Int) -> Bool { fatalError("late sample") }
-func exact_app_modules_reply(_ session: UnsafeMutableRawPointer, _ id: UInt64, _ ok: Bool,
-    _ data: UnsafePointer<UInt8>?, _ size: Int) -> Bool { fatalError("late reply") }
 @main struct Exercise {
   @MainActor static func main() async throws {
     let host = NSView()
@@ -618,22 +601,7 @@ func exact_app_modules_reply(_ session: UnsafeMutableRawPointer, _ id: UInt64, _
       fatalError("error resumed after retirement")
     } catch ModuleCallError.cancelled(let id) { precondition(id == 3) }
     sdk.close()
-    var samples = [String]()
-    let latest=ExactLatestSamples<String>(module.context) { samples.append($0) }
-    latest.offer("first")
-    latest.offer("second")
-    precondition(samples.isEmpty)
-    latest.flush()
-    latest.offer("third")
-    latest.finish(flushing:true)
-    latest.offer("late")
-    latest.flush()
-    precondition(samples == ["second","third"])
-    let stopped=ExactLatestSamples<String>(module.context) { samples.append($0) }
-    stopped.offer("cancelled")
-    stopped.finish(flushing:false)
-    stopped.flush()
-    precondition(samples == ["second","third"])
+    try await verifyLatestDelivery()
     let status = try await LocalOneInvoke(module, "self", context, Data())
     precondition(status == Data(#""status""#.utf8))
     var published: Data?
@@ -643,6 +611,17 @@ func exact_app_modules_reply(_ session: UnsafeMutableRawPointer, _ id: UInt64, _
     }
     let expected = Data(#"{"title":"last"}"#.utf8)
     precondition(published == expected && terminal == expected)
+    let page = try await LocalOneInvoke(module, "words", context, Data()) { _ in true }
+    try checkRecord(page, Data(#"{"rows":[{"id":1,"exactCheckedIntegers":true}],"payload":"AAEC"}"#.utf8))
+    (module as! OneModule).rowID = .max
+    do {
+      _ = try await LocalOneInvoke(module, "words", context, Data()) { _ in
+        fatalError("published an unsafe integer")
+      }
+      fatalError("accepted an unsafe integer")
+    } catch let refusal as _ExactUnsafeInteger {
+      precondition(refusal.message.contains("rows[].id"))
+    }
     let mount = NativeMount()
     var received = [String]()
     func show(_ name: String, _ generation: UInt32) {
@@ -677,12 +656,7 @@ func exact_app_modules_reply(_ session: UnsafeMutableRawPointer, _ id: UInt64, _
     precondition(event["exact:event"] as? String == "import" && event["args"] as? [String] == ["focus"])
     precondition(received.dropFirst() == ["fresh"] && host.subviews.isEmpty)
     precondition(manager.module(LocalTwoProvider()) == nil)
-    let retired = SessionView()
-    retired.pumpAppModules()
-    let late = AppModuleHost.attached(to: retired)!
-    await late.requests[42]!.value
-    precondition(late.requests.isEmpty)
-    AppModuleHost.detach(from: retired)
+    await verifyRequestRetirement()
 
     let first = NSView(), second = NSView()
     let a = NativeMount(), b = NativeMount()
@@ -728,6 +702,8 @@ func exact_app_modules_reply(_ session: UnsafeMutableRawPointer, _ id: UInt64, _
         &bin.display().to_string(),
     ]);
     sources.push(root().join("apple/native-views/LatestSamples.swift"));
+    sources.push(root().join("apple/tool/tests/native_views/LatestDelivery.swift"));
+    sources.push(root().join("apple/tool/tests/native_views/NativeRequests.swift"));
     sources.push(main);
     command.extend(sources.iter().map(|p| p.display().to_string()));
     command.extend(links);

@@ -165,6 +165,15 @@ impl MinMaxSizes {
         }
     }
 
+    /// The fit-content size in the offered space (CSS Sizing 3 §5.1).
+    pub fn fit(&self, offer: Available) -> LayoutUnit {
+        match offer {
+            Available::MinContent => self.min_content,
+            Available::MaxContent => self.max_content,
+            Available::Definite(size) => size.min(self.max_content).max(self.min_content),
+        }
+    }
+
     /// Intrinsic bounds and numeric limits meet at the border box. During
     /// intrinsic measurement no definite offer constrains fit-content.
     pub fn inline_limits(
@@ -429,12 +438,8 @@ impl crate::ConstraintSpace {
                 Display::InlineGrid | Display::InlineFlex | Display::InlineBlock | Display::Table
             );
         let automatic = match self.available[0] {
-            Available::MinContent => sizes.min_content,
-            Available::MaxContent => sizes.max_content,
-            Available::Definite(width) if fit_content => {
-                width.min(sizes.max_content).max(sizes.min_content)
-            }
-            Available::Definite(width) => width,
+            Available::Definite(width) if !fit_content => width,
+            offer => sizes.fit(offer),
         };
         let Some(fit) = transfer.filter(|_| !self.ignore_own_size[0]) else {
             return (sizes, automatic);

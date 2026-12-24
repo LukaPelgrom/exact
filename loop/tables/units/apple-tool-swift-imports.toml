@@ -1,0 +1,10 @@
+check = "cargo test -p exact-apple-tool --lib -- --include-ignored seeded_provider_imports_transitive_system_headers seeded_swift_imports_exclude_build_tools_and_other_destinations"
+builds = "Build a local Swift package and link its provider against the Mac, iOS simulator and iOS device SDKs."
+
+gate = false
+platform = "macos"
+package = "exact-apple-tool"
+paths = ["apple/native-views", "modules/apple-runtime", "host/macos/src/build.rs"]
+requires = ["xcrun --find swiftc", "xcrun --sdk iphonesimulator --show-sdk-path", "xcrun --sdk iphoneos --show-sdk-path"]
+
+reason = "Check the release host and development registration against the selected C imports. A warm build must catch a change to a transitive header alone."

@@ -1010,6 +1010,9 @@ fn solve_simple_flex_items(
                         let bottom = content_h + it.padding.top + it.border.top;
                         child_baseline = child_baseline.min(Some(bottom));
                     }
+                    if tree.style(it.node).is_scroll_container() {
+                        child_baseline = child_baseline.min(Some(h));
+                    }
                 }
                 let cinfo = tree.node_info(it.node);
                 let child_space = support::leaf_layout_space(

@@ -28,7 +28,8 @@ enum State {
         Option<Box<dyn resume::Resuming>>,
     ),
     Layout(layout::Layout),
-    Intrinsic(Box<intrinsic::Intrinsic>),
+    /// The scratch is kept for the frame's next question.
+    Intrinsic(Box<intrinsic::Intrinsic>, layout::FlexScratch),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,7 +119,10 @@ impl FlexFrame {
                     ctx,
                     (self.links.children)(ctx.node),
                 ) {
-                    Ok(frame) => self.state = State::Intrinsic(Box::new(frame)),
+                    Ok(frame) => {
+                        let scratch = core::mem::take(scratch);
+                        self.state = State::Intrinsic(Box::new(frame), scratch);
+                    }
                     Err(error) => return Some(error.into()),
                 }
             }
@@ -153,8 +157,9 @@ impl SolverFrame for FlexFrame {
     fn prepare_for_pool(&mut self) -> bool {
         let scratch = match &mut self.state {
             State::Layout(layout) => layout.take_scratch(),
-            State::Initial(_, scratch, _) | State::Pooled(scratch) => core::mem::take(scratch),
-            State::Intrinsic(_) => layout::FlexScratch::default(),
+            State::Initial(_, scratch, _)
+            | State::Pooled(scratch)
+            | State::Intrinsic(_, scratch) => core::mem::take(scratch),
         };
         self.state = State::Pooled(scratch);
         true
@@ -212,7 +217,7 @@ impl SolverFrame for FlexFrame {
         match &mut self.state {
             State::Initial(..) | State::Pooled(_) => unreachable!(),
             State::Layout(frame) => frame.step(ctx, parent, budget, limit),
-            State::Intrinsic(frame) => Self::step_intrinsic(frame, ctx, budget, limit),
+            State::Intrinsic(frame, _) => Self::step_intrinsic(frame, ctx, budget, limit),
         }
     }
 }

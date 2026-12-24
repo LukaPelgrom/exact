@@ -350,7 +350,10 @@ fn site(temp: &tempfile::TempDir) -> PathBuf {
 
 #[test]
 fn boot_samples_only_opening_field_types() {
-    let boot = |markup| super::boot("runtime", &[("home", "home")], false, markup);
+    let boot = |markup| {
+        let drawings = super::Pressed::default();
+        super::boot("runtime", &[("home", "home")], false, drawings, markup)
+    };
     assert!(!boot(b"<p>text</p>").contains("querySelectorAll"));
     assert!(boot(b"<input><input>").contains("querySelectorAll('input:not([type=file])')"));
     assert!(boot(b"<textarea></textarea><select>").contains("querySelectorAll('select,textarea')"));
@@ -1311,6 +1314,9 @@ component ArticlePage(slug: string):
         "shared module publication ({total} B) must be < half of monolithic ({whole} B)"
     );
 }
+
+#[path = "data_split_icon_tests.rs"]
+mod icons;
 
 #[test]
 fn nested_tab_stacks_read_the_tab_beyond_the_panel_and_condition() {

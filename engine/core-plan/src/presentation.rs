@@ -60,10 +60,11 @@ pub(crate) fn owns_drag(plan: &Plan, node: &NodesRow) -> bool {
         })
 }
 
-pub const ROTATION_GUARDS: u32 = BOUND_STYLE | GUARD_CALLS | VIEWPORT_GUARD;
+// Local to rotation checks. Closed choices need no arithmetic on their results.
+const DEGREES: u32 = 2;
+pub const ROTATION_GUARDS: u32 = BOUND_STYLE | GUARD_CALLS | VIEWPORT_GUARD | DEGREES;
 
 pub(crate) struct RotationChecks {
-    pub binding: fn(&Plan, &BindingsRow, AdmissionHost) -> bool,
     pub node: fn(&Plan, &NodesRow, AdmissionHost, StyleLink, bool) -> bool,
     pub photo: Option<fn(&Plan, NodesId) -> Option<(NodesId, BindingsId)>>,
 }
@@ -83,9 +84,6 @@ impl crate::paint::PaintUnit {
         self.rotation = Some(
             &const {
                 RotationChecks {
-                    binding: |p, b, host| {
-                        rotation_choices::<SELECT>(p, b, host == AdmissionHost::AppKit).is_some()
-                    },
                     node: rotation_on_node_with::<SELECT>,
                     photo: if PHOTO {
                         Some(photo_rotation::<SELECT>)
@@ -110,14 +108,19 @@ pub fn rotation_guards(p: &Plan, host: AdmissionHost) -> u32 {
     let mut guards = BOUND_STYLE;
     for node in p.nodes.iter() {
         for b in node_bindings(p, &node).filter(|b| b.is_style(StyleId::Rotate)) {
-            if host == AdmissionHost::AppKit && !crate::computed::inline_guard_calls(p, &b) {
+            let degrees = angles::<ROTATION_GUARDS>(p, &b, false) == Some(Angles::Degrees);
+            if degrees {
+                guards |= DEGREES;
+            } else if host == AdmissionHost::AppKit && !crate::computed::inline_guard_calls(p, &b) {
                 continue;
             }
             // Omit each reader in turn so a derive can require either or both.
-            if !scalar_choice::<VIEWPORT_GUARD>(p, node.arm, &b, false) {
+            if !scalar_choice::<VIEWPORT_GUARD>(p, node.arm, &b, false, degrees) {
                 guards |= GUARD_CALLS;
             }
-            if !p.resources.is_empty() && !scalar_choice::<GUARD_CALLS>(p, node.arm, &b, true) {
+            if !p.resources.is_empty()
+                && !scalar_choice::<GUARD_CALLS>(p, node.arm, &b, true, degrees)
+            {
                 guards |= VIEWPORT_GUARD;
             }
         }
@@ -136,7 +139,7 @@ pub fn rotation_on_node<const CHOICES: bool>(p: &Plan, node: &NodesRow) -> bool 
 }
 
 /// Literals pair in declaration order. A computed rotation needs the
-/// mount's sole choice index and a valid guard in that mount's scope.
+/// mount's sole operand and a type check in that mount's scope.
 fn rotation_on_node_with<const SELECT: u32>(
     p: &Plan,
     node: &NodesRow,
@@ -145,9 +148,7 @@ fn rotation_on_node_with<const SELECT: u32>(
     calls: bool,
 ) -> bool {
     let planar = match host {
-        // AppKit checks every angle at the binding, Android only on a painted leaf.
-        AdmissionHost::AppKit => false,
-        AdmissionHost::AndroidCanvas => true,
+        AdmissionHost::AppKit | AdmissionHost::AndroidCanvas => true,
         _ => {
             let Some(gesture) = gesture_owner::<false>(p, node) else {
                 return false;
@@ -166,14 +167,24 @@ fn rotation_on_node_with<const SELECT: u32>(
     let mut axes = fields(StyleId::RotateAxis);
     let mut computed = false;
     fields(StyleId::Rotate).enumerate().all(|(index, angle)| {
-        computed |= SELECT & BOUND_STYLE != 0
-            && crate::literal_value(p, &angle).is_none()
-            && (host != AdmissionHost::AppKit
-                || SELECT & GUARD_CALLS != 0 && crate::computed::inline_guard_calls(p, &angle));
-        axes.next()
+        if !axes
+            .next()
             .is_some_and(|axis| p.code_at(axis.expr) == p.code_at(angle.expr))
-            && (!computed || (index == 0 && scalar_choice::<SELECT>(p, node.arm, &angle, calls)))
-            && (!planar || rotation_choices::<SELECT>(p, &angle, true).is_some())
+        {
+            return false;
+        }
+        let Some(domain) = angles::<SELECT>(p, &angle, planar) else {
+            return false;
+        };
+        let degrees = domain == Angles::Degrees;
+        computed |= crate::literal_value(p, &angle).is_none();
+        if computed && index != 0 {
+            return false;
+        }
+        let needs_scope = degrees
+            || host != AdmissionHost::AppKit
+            || SELECT & GUARD_CALLS != 0 && crate::computed::inline_guard_calls(p, &angle);
+        !computed || !needs_scope || scalar_choice::<SELECT>(p, node.arm, &angle, calls, degrees)
     }) && axes.next().is_none()
 }
 
@@ -433,8 +444,15 @@ impl Presentation {
     }
 }
 
-/// Check all choices and report whether any can move the box.
-fn rotation_choices<const SELECT: u32>(plan: &Plan, b: &BindingsRow, planar: bool) -> Option<bool> {
+#[derive(PartialEq)]
+enum Angles {
+    Still,
+    Moving,
+    // The mount must prove the expression returns a number.
+    Degrees,
+}
+
+fn angles<const SELECT: u32>(plan: &Plan, b: &BindingsRow, planar: bool) -> Option<Angles> {
     let ty = crate::direct(&plan.code_at(b.expr), Opcode::LoadDerive)
         .map(|id| plan.derives[id as usize].ty);
     let mut moves = false;
@@ -453,22 +471,25 @@ fn rotation_choices<const SELECT: u32>(plan: &Plan, b: &BindingsRow, planar: boo
     if let Some(value) = crate::literal_value(plan, b) {
         check(value)?;
     } else if SELECT & BOUND_STYLE != 0 {
-        // Persisted or host-supplied state can select an angle but cannot bound its values.
-        let expr = crate::code::value_expr(plan, b)?;
-        if crate::direct(&plan.code_at(expr), Opcode::LoadSlot).is_some() {
+        // An invalid literal in a closed choice must never fall back to numeric paint.
+        let mut valid = true;
+        let closed = crate::code::guarded_values::<SELECT>(plan, b, |value| {
+            valid &= check(value).is_some();
+            Some(())
+        });
+        if !valid {
             return None;
         }
-        crate::code::guarded_values::<SELECT>(plan, b, check)?;
+        if closed.is_none() {
+            return (SELECT & DEGREES != 0).then_some(Angles::Degrees);
+        }
     } else {
         return None;
     }
-    Some(moves)
+    Some(if moves { Angles::Moving } else { Angles::Still })
 }
 
 pub fn carries(plan: &Plan, binding: &BindingsRow) -> bool {
-    if rotates(binding) {
-        return rotation_choices::<ROTATION_GUARDS>(plan, binding, false).is_some();
-    }
     binding.kind == BindingKind::Style
         && (binding.id == StyleId::Scale as u16
             || (resolves_policy(binding)
@@ -513,7 +534,10 @@ pub fn uses_layout_motion(plan: &Plan) -> bool {
 pub fn uses_planar_rotation(plan: &Plan) -> bool {
     plan.bindings.iter().any(|b| {
         b.is_style(StyleId::Rotate)
-            && rotation_choices::<ROTATION_GUARDS>(plan, &b, true) == Some(true)
+            && matches!(
+                angles::<ROTATION_GUARDS>(plan, &b, true),
+                Some(Angles::Moving | Angles::Degrees)
+            )
     })
 }
 
@@ -603,7 +627,7 @@ fn photo_rotation<const SELECT: u32>(
                 .map(|id| (id, plan.binding(id)))
                 .filter(|(_, b)| b.is_style(StyleId::Rotate))
                 .last()?;
-            (rotation_choices::<SELECT>(plan, &angle, false) == Some(true)).then_some((node, id))
+            (angles::<SELECT>(plan, &angle, false) != Some(Angles::Still)).then_some((node, id))
         })
 }
 
@@ -807,7 +831,7 @@ pub fn uses_box_transform(plan: &Plan, node: &NodesRow, vector: bool) -> bool {
         }
     }
     let moves = rotation
-        .is_some_and(|b| rotation_choices::<ROTATION_GUARDS>(plan, &b, false) != Some(false))
+        .is_some_and(|b| angles::<ROTATION_GUARDS>(plan, &b, false) != Some(Angles::Still))
         || scale.is_some_and(
             |b| !matches!(crate::literal_value(plan, &b), Some(Value::Number(n)) if n as f32 == 1.),
         );

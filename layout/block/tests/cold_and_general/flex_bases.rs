@@ -70,6 +70,11 @@ fn a_percentage_limit_repeats_no_rows_in_an_items_base() {
         20.,
     );
     rows(
+        |grid| grid.max_size[1] = LengthValue::Percent(0.5),
+        20.,
+        20.,
+    );
+    rows(
         |grid| grid.min_size[1] = LengthValue::Percent(0.5),
         77.,
         40.,

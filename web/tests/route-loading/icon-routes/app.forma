@@ -1,0 +1,5 @@
+forma icons
+
+icons
+  icon.plus = icon(sf "plus", svg "icons/plus.svg")
+  icon.minus = icon(sf "minus", svg "icons/minus.svg")

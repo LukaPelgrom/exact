@@ -67,7 +67,7 @@ paint_fields! {
     "translate_percent" => TranslatePercent(open),
     "translate_z" => TranslateZ(open),
     "scale" => Scale(open),
-    "rotate" => Rotate(closed),
+    "rotate" => Rotate(open),
     "transition" | "layout_transition" => Transition(closed),
     "transform_origin" => TransformOrigin(closed),
     "color_scheme" => ColorScheme(closed),

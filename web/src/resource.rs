@@ -487,6 +487,7 @@ impl<'a> NodeContext<'a> {
         let mut style_parts = crate::bindings::styles::Parts::default();
         let (mut split_key, mut split_width) = (None, None);
         let form = crate::active::events::form(plan, &node);
+        let login = crate::control::submit::live(plan, id, census.fragment.as_deref(), &mut attrs);
         let mut form_attrs = (form && !plan.route_splits.is_empty()).then(Vec::new);
         let mut always_shown = false;
         let (mut presentation, mut modal_key) = (None, String::from("''"));
@@ -1230,11 +1231,7 @@ impl<'a> NodeContext<'a> {
                 None => row,
             };
             let row = if form {
-                let attrs = pane.map_or_else(
-                    || format!("style:'{}'", crate::projection::SUBMIT_FORM_STYLE),
-                    |attrs| attrs.join(","),
-                );
-                format!("{{tag:'form',key:'f{id}'+k,attrs:{{novalidate:'',{attrs}}}{form_inert},children:[{row}]}}")
+                crate::control::submit::form_row(id, row, pane, &form_inert, login)
             } else {
                 row
             };

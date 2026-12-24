@@ -407,7 +407,7 @@ pub(crate) fn simple_content_width(
         return None;
     }
     if widest {
-        if let Some(&(_, cached)) = cold.intrinsic_memos.get(&node) {
+        if let Some((_, cached)) = cold.intrinsic_memos.get(&node) {
             return Some(cached.max_content);
         }
     } else if s.writing != Writing::default()
@@ -525,7 +525,7 @@ fn simple_flex_intrinsic(
 ) -> Option<MinMaxSizes> {
     let memoizable = percent_basis_x.is_none() && !ignore_inline_bounds;
     if memoizable {
-        if let Some(&(cached_max_only, sizes)) = cold.intrinsic_memos.get(&node) {
+        if let Some((cached_max_only, sizes)) = cold.intrinsic_memos.get(&node) {
             if !cached_max_only || max_content_only {
                 if let Some(c) = cost.as_deref_mut() {
                     if budget.remaining.saturating_sub(*c) < 2 {
@@ -776,7 +776,7 @@ fn simple_flex_intrinsic(
         max_content: clamp(max),
     };
     if memoizable {
-        cold.intrinsic_memos.insert(node, (max_content_only, out));
+        cold.intrinsic_memos.insert(node, max_content_only, out);
     }
     Some(out)
 }

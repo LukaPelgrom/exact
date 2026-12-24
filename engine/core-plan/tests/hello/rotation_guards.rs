@@ -26,7 +26,7 @@ fn check(plan: &Plan, host: AdmissionHost, accepts: bool) {
 }
 
 #[test]
-fn rotation_checks_the_viewport_field_and_keeps_angles_closed() {
+fn rotation_checks_the_viewport_field_in_guards_and_angles() {
     use exact_core_link::DYNAMIC;
     use exact_core_plan::{paint, Links, StyleUnit};
     use exact_plan::{bytecode::instructions, Opcode};
@@ -67,7 +67,7 @@ component App:
         check(&plan, UIKit, false);
     }
     let open = compile(&source.replace(r#"wide ? "-90deg" : "90deg""#, "screen.width"));
-    check(&open, UIKit, false);
+    check(&open, UIKit, true);
     let request = compile(&source.replace("exactViewport()", "fetchScreen()"));
     check(&request, UIKit, false);
 }
@@ -213,7 +213,7 @@ fn rotation_needs_its_selected_guard_reader() {
 }
 
 #[test]
-fn rotation_keeps_open_angles_and_non_text_inputs_out() {
+fn rotation_keeps_open_strings_and_invalid_guards_out() {
     let mut late = compile(ARROW);
     late.slots[0].late = true;
     let mut wrong = compile(&ARROW.replace("  state query", "  state flag = true\n  state query"));

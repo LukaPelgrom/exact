@@ -319,6 +319,16 @@ impl LayoutJob {
                 unreachable!()
             };
             let old_frag = core::mem::replace(&mut entry.2, new_frag);
+            if cfg!(debug_assertions) {
+                // Where the solvers differ, the host would keep the first layout.
+                let mut diff = ReceiptDiffJob::new(&self.state.arena, Some(old_frag), new_frag);
+                let receipt = core::iter::repeat_with(|| diff.step(&mut Budget::new(u32::MAX)));
+                let differs = receipt.flatten().next().unwrap().ops.into_iter().next();
+                assert_eq!(
+                    differs, None,
+                    "a box of {node:?} has another layout than its host"
+                );
+            }
             if self.state.accepted == Some(old_frag) {
                 self.state.arena.retain(new_frag);
                 self.state.accepted = Some(new_frag);

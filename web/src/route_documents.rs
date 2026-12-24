@@ -214,7 +214,8 @@ pub(crate) fn project(
         // Only the booted view tells us which live styles are mounted. A style
         // in an inactive branch can still leave the page adopting rows by key.
         let ordinals = shared.tx_split && (pattern_shell || url_inputs::needed(plan))
-            || shared.base_live && resource::adopts_by_key(plan, options.development);
+            || shared.base_live && resource::adopts_by_key(plan, options.development)
+            || control::submit::repeated(plan);
         let runner = plan.boot_document(url, ordinals);
         crate::finish_edit(
             starting,

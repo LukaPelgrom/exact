@@ -7,14 +7,12 @@ fn a_burst_releases_idle_shaping_but_keeps_pending_tickets() {
     tables.pending.insert(1, PendingShapes::default());
     state.shaping = Some(Box::new(tables));
     let mut work = Box::<Work>::default();
-    work.dirty_prev.reserve(160);
     work.stack.reserve(64);
     work.cold_obs.records.reserve(160);
     work.cold_obs.bookmarks.reserve(160);
     state.caches_peak = 160;
     state.recycle_work(work);
     let work = state.spare_work.as_ref().unwrap();
-    assert!(work.dirty_prev.capacity() <= 32);
     assert!(work.stack.capacity() <= 16);
     assert!(work.cold_obs.records.capacity() <= 64);
     assert!(work.cold_obs.bookmarks.capacity() <= 32);
@@ -49,6 +47,31 @@ fn a_large_memo_table_is_released_in_steps() {
 }
 
 #[test]
+fn a_width_memo_counts_only_in_its_run_and_many_give_back_their_room() {
+    let arena = FragmentArena::default();
+    let key = |index| NodeKey {
+        index,
+        generation: 0,
+    };
+    let mut memos = cold::WidthMemos::default();
+    let sizes = MinMaxSizes::default();
+    memos.insert(key(3), true, sizes);
+    assert_eq!(memos.get(&key(3)), Some((true, sizes)));
+    // As many runs as there are numbers, less one.
+    memos.run = u32::MAX;
+    memos.insert(key(4), true, sizes);
+    assert_eq!(memos.get(&key(3)), None);
+    memos.forget(&arena);
+    assert_eq!([3, 4].map(|n| memos.get(&key(n))), [None; 2]);
+    for (count, kept) in [(1024, 1024), (1025, 0)] {
+        (0..count).for_each(|n| memos.insert(key(n), true, sizes));
+        memos.forget(&arena);
+        assert_eq!(memos.get(&key(3)), None);
+        assert_eq!(memos.pages.len(), kept);
+    }
+}
+
+#[test]
 fn a_transactional_burst_trims_idle_work_after_commit_or_rollback() {
     for rollback in [false, true] {
         let mut job = LayoutReleases::default().into_job(
@@ -67,14 +90,12 @@ fn a_transactional_burst_trims_idle_work_after_commit_or_rollback() {
         }
         let mut work = job.state.work();
         work.stack.reserve(128);
-        work.dirty_prev.reserve(128);
         work.cold_obs.records.reserve(128);
         work.cold_obs.bookmarks.reserve(128);
         job.state.shaping = Some(Box::new(ShapeTables::default()));
         job.state.recycle_work(work);
         let spare = job.state.spare_work.as_ref().unwrap();
         assert!(spare.stack.capacity() <= 32);
-        assert!(spare.dirty_prev.capacity() <= 64);
         assert!(spare.cold_obs.records.capacity() <= 64);
         assert!(spare.cold_obs.bookmarks.capacity() <= 32);
         assert!(job.state.shaping.is_some());

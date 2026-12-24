@@ -17,7 +17,10 @@ fn conversion_and_saturation_edges() {
             LayoutUnit::from_f32(f32::NAN, mode),
             Err(UnitDiagnostic::NanInput)
         );
-        assert_eq!(eval_calc_f64(f64::NAN, mode), Err(UnitDiagnostic::NanInput));
+        assert_eq!(
+            LayoutUnit::from_f64(f64::NAN, mode),
+            Err(UnitDiagnostic::NanInput)
+        );
         assert_eq!(
             LayoutUnit::from_f64(f64::INFINITY, mode),
             Err(UnitDiagnostic::Saturated)
@@ -39,7 +42,10 @@ fn conversion_and_saturation_edges() {
             Err(UnitDiagnostic::NanInput)
         );
     }
-    assert_eq!(resolve_percent(px(250.), 0.5, Trunc), Ok(px(125.)));
+    assert_eq!(
+        LayoutUnit::from_f64(percent_px(px(250.), 0.5), Trunc),
+        Ok(px(125.))
+    );
     assert_eq!(LayoutUnit::from_f64(-1.5 / 64., NearestAway), Ok(raw(-2)));
 }
 

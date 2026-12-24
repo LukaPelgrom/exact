@@ -1,8 +1,8 @@
 //! Per-document managed control needs and provenance reporting (`control_needs`).
-use super::{admission, readonly};
+use super::{admission, readonly, row_kind};
 use crate::plan::Plan;
 use crate::projection::{
-    nodes::{bound_value, managed_text, reads_control},
+    nodes::{bound_value, reads_control},
     props,
 };
 use exact_kernel_style::{NodeType, PropId};
@@ -78,30 +78,30 @@ pub(crate) fn needs(plan: &Plan, map: &contract::SourceMap, app: &Path) -> Needs
             continue;
         }
         let text = node.node_type == NodeType::TextInput as u8;
-        let kind = (node.node_type == NodeType::Control as u8)
-            .then(|| props::literal(plan, site, PropId::Type))
-            .flatten();
-        let discrete = matches!(
-            kind.as_deref(),
-            Some("checkbox" | "range" | "select" | "switch" | "date" | "time")
-        );
-        if !text && !discrete {
+        if !text && node.node_type != NodeType::Control as u8 {
+            continue;
+        }
+        let managed = row_kind(plan, site, &node) != 0;
+        // A window can still mark an unmanaged text field readonly.
+        if !managed && !text {
             continue;
         }
         let bound = bound_value(plan, &node);
         let reader = reads_control(plan, &node);
-        let mut events = plan.events(&node);
-        let change = events.any(|event| event == Change);
+        let change = plan.events(&node).any(|event| event == Change);
+        let changed_choice = (change && !text)
+            .then(|| props::literal(plan, site, PropId::Type))
+            .flatten();
         #[rustfmt::skip]
         let parts: Vec<_> = [
-            ("cancel", change && matches!(kind.as_deref(), Some("range" | "select"))),
+            ("cancel", matches!(changed_choice.as_deref(), Some("range" | "select"))),
             ("composition", text && (reader || bound && editable(plan, site)) && turns),
             ("early", reader),
             ("hold", text && reader && turns),
             ("offer", change),
             ("readonly", readonly(plan, site, &node)),
-            ("settle", !node.handlers.is_empty() && (!text || managed_text(plan, &node))),
-            ("unread", bound && discrete && !reader),
+            ("settle", managed && !node.handlers.is_empty()),
+            ("unread", bound && !text && !reader),
             ("writer", bound && turns),
         ].into_iter().filter_map(|(name, selected)| selected.then_some(name)).collect();
         if !parts.is_empty() {

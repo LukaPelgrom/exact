@@ -149,6 +149,25 @@ lanes to compare.
   grid is 900px wide in Chromium and 300px here and in Firefox, with a box 900px wide here and 300px
   in Firefox.
 
+## Controls, canvases and positioned boxes with a ratio
+
+Unless the line says otherwise, these are gaps and not choices.
+
+- A border that an author writes on a checkbox: Chromium and Firefox draw their own checkbox and leave
+  the border out. A web page made by Exact does so too, and a native host should show the border.
+- A height limit of a canvas does not reach its automatic width: `max-height: 30px` gives 300 by 30 px,
+  and 60 by 30 px in both browsers; `min-height: 200px` gives 300 by 200 px, not 400 by 200. With
+  `box-sizing: border-box` its limits are off by the padding. Without a width it is not stretched across
+  a flex column, and a width of `min-content` or another keyword differs.
+- By choice, a range 10px wide at 2:1 keeps the height of the platform's range. The browsers make it 5px
+  high.
+- An absolute box with a width, a height and a ratio is at least as wide as its content:
+  `width: 10px; height: 20px` at 16:9 around a box 44px wide is 44px wide. Chromium does this too, and
+  Firefox gives 10px, as CSS Sizing 4 §4.3 does, since the ratio does not set the width. For a control,
+  and with `overflow: clip`, both browsers give 10px.
+- By choice, an absolute control with `top`, `bottom` and a ratio but no width is at least as wide as its
+  content, as other boxes are in Chromium. Both browsers give the control the width from the ratio.
+
 ## Out of an app's reach
 
 A table keeps its size when a `tbody` or `tr` is removed and the boxes in it are not. No turn an app

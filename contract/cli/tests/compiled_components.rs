@@ -17,6 +17,8 @@ use exact_runner::{Kernel, ViewId};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[path = "compiled_components/repeated_children.rs"]
+mod repeated_children;
 #[path = "compiled_components/reviewed.rs"]
 mod reviewed;
 #[path = "compiled_components/svg_tint_and_selective.rs"]

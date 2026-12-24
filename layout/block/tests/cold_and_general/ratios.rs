@@ -962,3 +962,87 @@ fn an_items_own_padding_gives_it_a_width_through_its_ratio() {
         );
     }
 }
+
+/// The ratio of an item gives it a height from the narrowest width of its content. The content can
+/// read that height and get wider, which then widens the item (CSS Flexbox 1 §9.4 and CSS Sizing 4
+/// §5.1). The widths are Chromium's and Firefox's.
+#[test]
+fn a_column_items_minimum_width_follows_the_height_its_ratio_gives() {
+    let check = |edit: fn(&mut BoxStyle, &mut BoxStyle), [width, height, content]: [f32; 3]| {
+        let mut column = BoxStyle {
+            flex_direction: FlexDirection::Column,
+            size: [px(300.), LengthValue::Auto],
+            ..style(Display::Flex)
+        };
+        let mut item = BoxStyle {
+            size: [LengthValue::Auto, LengthValue::Percent(0.75)],
+            align_self: AlignSelf::Start,
+            ..ratio(Display::Block, 1., 2.)
+        };
+        edit(&mut column, &mut item);
+        let mut reads_height = ratio(Display::Block, 16., 9.);
+        reads_height.min_size[1] = LengthValue::Percent(0.5);
+        let mut inner = style(Display::Block);
+        inner.size = [px(10.), px(4.)];
+        let reads_height = node(reads_height, vec![node(inner, vec![])]);
+        assert_boxes(
+            node(column, vec![node(item, vec![reads_height])]),
+            &[
+                [0., 0., 300., height],
+                [0., 0., width, height],
+                [0., 0., content, height / 2.],
+                [0., 0., 10., 4.],
+            ],
+        );
+    };
+    let wide = 17.765625;
+    check(|_, _| {}, [wide, 20., wide]);
+    check(|_, item| item.min_size[0] = px(0.), [10., 20., wide]);
+    check(|_, item| item.max_size[0] = px(15.), [15., 20., wide]);
+    check(|_, item| item.size[0] = MIN_CONTENT, [wide, 20., wide]);
+    check(
+        |_, item| item.min_size[1] = px(40.),
+        [35.546875, 40., 35.546875],
+    );
+    check(
+        |_, item| item.max_size[1] = px(12.),
+        [10.65625, 12., 10.65625],
+    );
+    check(
+        |column, _| column.flex_wrap = FlexWrap::Wrap,
+        [wide, 20., wide],
+    );
+    let grown = |column: &mut BoxStyle, item: &mut BoxStyle| {
+        column.min_size[1] = px(30.);
+        item.flex_grow = 1.;
+    };
+    check(grown, [26.65625, 30., 26.65625]);
+}
+
+/// A wrapping column looks for its content width before it gives its items a height. An item whose
+/// height is a percentage has no width then, as in Chromium and Firefox.
+#[test]
+fn a_wrapping_columns_content_width_reads_no_height_that_it_distributes() {
+    let item = BoxStyle {
+        size: [LengthValue::Auto, LengthValue::Percent(0.5)],
+        flex_basis: px(160.),
+        align_self: AlignSelf::Baseline,
+        ..ratio(Display::Block, 3., 2.)
+    };
+    let column = BoxStyle {
+        flex_direction: FlexDirection::Column,
+        flex_wrap: FlexWrap::Wrap,
+        ..style(Display::Flex)
+    };
+    let empty = node(style(Display::Block), vec![]);
+    let column = node(column, vec![node(item, vec![]), empty]);
+    assert_boxes(
+        node(style(Display::Flex), vec![column]),
+        &[
+            [0., 0., 320., 160.],
+            [0., 0., 0., 160.],
+            [0., 0., 240., 160.],
+            [0., 160., 240., 0.],
+        ],
+    );
+}

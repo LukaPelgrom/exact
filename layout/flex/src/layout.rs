@@ -1242,8 +1242,10 @@ impl Layout {
                         self.phase = Phase::Line;
                         break;
                     }
+                    let item = &self.items[self.i];
+                    let style = ctx.tree.style(item.node);
                     let skip_cross =
-                        skip_cross && !self.items[self.i].refits_inline_size(&self.c, ctx.tree);
+                        skip_cross && !item.refits_inline_size(style, &self.c, ctx.tree);
                     if skip_cross {
                         l.main_used += i64::from(self.targets[self.i].size.raw());
                     }

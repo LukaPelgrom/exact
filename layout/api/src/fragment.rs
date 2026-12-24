@@ -704,7 +704,9 @@ impl FragmentArena {
         f(fragment, store.space(fragment.key.0))
     }
     /// If `parent` has a non-provisional child fragment at `index` for `node`,
-    /// returns `(child_id, epoch)`.
+    /// returns `(child_id, epoch)`. A patch of `parent` gives up without one: a place that
+    /// another box had tells the wrong size and margins, and a positioned box that an item
+    /// contained can have had it.
     #[inline]
     pub fn prev_child_at(
         &self,

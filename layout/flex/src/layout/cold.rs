@@ -318,13 +318,7 @@ impl Layout {
                             // floor before line collection (CSS Sizing 4 §4.3).
                             (inline + self.c.metrics.edges[0]).max(sizes.min_content)
                         } else {
-                            match self.space.available[0] {
-                                Available::MinContent => sizes.min_content,
-                                Available::MaxContent => sizes.max_content,
-                                Available::Definite(v) => {
-                                    v.min(sizes.max_content).max(sizes.min_content)
-                                }
-                            }
+                            sizes.fit(self.space.available[0])
                         };
                         (border, false)
                     } else {
@@ -477,7 +471,8 @@ impl Layout {
                 Phase::CrossFitAnswer(offer) => {
                     let item = &mut self.items[self.i];
                     let style = ctx.tree.style(item.node);
-                    let fitted = item.read_cross_fit(style, &self.c, ctx, offer);
+                    let fitted =
+                        item.read_cross_fit(style, &self.c, ctx, offer, self.targets[self.i].size);
                     // The final line can still change a stretch size or limit.
                     let measure = item.stretch || item.stretch_bound;
                     let mut question = item.layout_question(

@@ -550,7 +550,7 @@ fn column_text_work_seed_refuses_a_repeated_intrinsic_question() {
 
 #[test]
 fn automatic_minimum_uses_the_replaced_item_size_suggestion() {
-    for (replaced, expected) in [(false, 60.), (true, 40.)] {
+    for (replaced, expected) in [(false, 100.), (true, 80.)] {
         let parent = BoxStyle {
             size: [LengthValue::Px(30.), LengthValue::Auto],
             ..container()
@@ -565,7 +565,7 @@ fn automatic_minimum_uses_the_replaced_item_size_suggestion() {
                 LeafSizing::Intrinsic
             },
             aspect_ratio: Some(AspectRatio::new(2., 1.)),
-            size: [LengthValue::Auto, LengthValue::Px(30.)],
+            size: [LengthValue::Auto, LengthValue::Px(50.)],
             ..Default::default()
         };
         let (t, root) = flat(parent, &[child]);

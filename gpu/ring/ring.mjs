@@ -89,20 +89,19 @@ function tsReadback(device,slot,passes,id,live,reply){
 }
 /* TIMESTAMPS_END */
 /* COMPUTE */
-function preflightCompute(c,frame,buffers,limits,texture,buffer,arena){
-  if(c.name==='CreateBuffer')buffers.set(c.handle.index,c.desc);
+function preflightCompute(c,frame,limits,desc,arena){
   if(c.name==='CreateComputePipeline')arena(frame,c.desc.entry);
   if(c.name==='CreateTextureViewMip') {
-    const d=texture(c.texture),mips=d.mips??1;
+    const d=desc('Texture',c.texture),mips=d.mips??1;
     if(!c.mip_count||c.base_mip+c.mip_count>mips)fail('texture mip view range; fix: keep base_mip + mip_count within texture mip levels with mip_count >= 1');
   }
   if(c.name==='DispatchWorkgroups'&&(!c.x||!c.y||!c.z||c.x>65535||c.y>65535||c.z>65535))fail('dispatch workgroups; fix: supply non-zero workgroup counts within 1..=65535');
   if(c.name==='DispatchWorkgroupsIndirect') {
-    const b=buffer(c.buffer),off=number(c.offset);
+    const b=desc('Buffer',c.buffer),off=number(c.offset);
     if(off%4||!(b.usage&64)||off+12>number(b.size))fail('indirect dispatch buffer; fix: align offset to 4 bytes on an INDIRECT buffer with >= 12 bytes');
   }
   if(c.name==='ReadBuffer') {
-    const b=buffer(c.buffer),off=number(c.offset),sz=number(c.size);
+    const b=desc('Buffer',c.buffer),off=number(c.offset),sz=number(c.size);
     if(!sz||off%4||sz%4||!(b.usage&1)||off+sz>number(b.size)||sz>limits.maxBufferSize)fail('buffer readback; fix: supply positive 4-byte aligned range inside a COPY_SRC buffer within limits');
   }
 }
@@ -122,11 +121,17 @@ function readBuffer(src,raw,c,id,live,reply,track,work){
 /* COMPUTE_END */
 
 const visitCommand=readCommand;
-const fail = why => { throw Error(`${why}; fix: validate a complete frame in the current generation`); };
+const fail = (why,fix='validate a complete frame in the current generation') => { throw Error(`${why}; fix: ${fix}`); };
+function within(n,most,what,fix) {
+  if(n>most)fail(`${n} ${what} exceed the device limit of ${most}`,fix??`use at most ${most} ${what}`);
+}
 const submission = id => { if(typeof id!=='bigint'||id<0n||id>0xffffffffffffffffn)fail('submission identity must be u64 bigint'); };
 const number = value => { const n=Number(value); if(!Number.isSafeInteger(n)) fail('integer exceeds JavaScript range'); return n; };
 const bytesOf = input => input instanceof Uint8Array ? input : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer,input.byteOffset,input.byteLength) : new Uint8Array(input);
-const equal = (a,b) => { if(a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;return true; };
+function matches(bytes,at,expected) {
+  for(let i=0;i<expected.length;i++)if(bytes[at+i]!==expected[i])return false;
+  return true;
+}
 export function hash(bytes) {
   let lo=0x84222325, hi=0xcbf29ce4;
   for(const byte of bytes) {
@@ -177,6 +182,15 @@ class FrameReader {
   u64(){return this.view.getBigUint64(this.take(8),true);}
   bool(){const b=this.u8();if(b>1)fail('option or bool tag');return b===1;}
   length(){const n=number(this.u64());if(n>this.end-this.at)fail('vector length');return n;}
+  header(length) {
+    const end=this.end-length-8;
+    if(!Number.isSafeInteger(end)||end<this.at)fail('encoder frame bounds');
+    this.at=end;
+    if(this.length()!==length)fail('encoder arena length');
+    const header=this.bytes.subarray(0,this.at);
+    if(this.live&&this.view.getBigUint64(this.end,true)!==hash(header))fail('checksum mismatch');
+    return header;
+  }
 }
 Object.freeze(FrameReader.prototype);
 Object.freeze(FrameReader);
@@ -184,18 +198,17 @@ Object.freeze(FrameReader);
  * The caller supplies the arena length from the encoder that owns these bytes.
  */
 export function recordedFrame(input,arenaLength) {
-  const bytes=bytesOf(input),view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-  if(view.getUint32(4,true)===frameVersion)return bytes;
-  const r=new FrameReader(bytes,true),end=r.end-arenaLength-8;
-  r.take(end-r.at);if(r.length()!==arenaLength)fail('encoder arena length');
-  if(view.getBigUint64(r.end,true)!==hash(bytes.subarray(0,r.at)))fail('checksum mismatch');
-  const out=bytes.slice(),v=new DataView(out.buffer);v.setUint32(4,frameVersion,true);
+  const r=new FrameReader(input,true);
+  if(!r.live)return r.bytes;
+  r.header(arenaLength);
+  const out=r.bytes.slice(),v=new DataView(out.buffer);v.setUint32(4,frameVersion,true);
   v.setBigUint64(r.end,hash(out.subarray(0,r.end)),true);return out;
 }
 const choice=v=>v.name.replace(/([a-z])([A-Z])/g,'$1-$2').toLowerCase();
 const format=v=>{const m={Astc4x4Unorm:'astc-4x4-unorm',Astc4x4UnormSrgb:'astc-4x4-unorm-srgb',Astc8x8Unorm:'astc-8x8-unorm',Astc8x8UnormSrgb:'astc-8x8-unorm-srgb',Bc7RgbaUnorm:'bc7-rgba-unorm',Bc7RgbaUnormSrgb:'bc7-rgba-unorm-srgb'};return m[v.name]??v.name.toLowerCase().replace('srgb','-srgb');};
 const blockSize=name=>name.startsWith('Astc8x8')?8:name.startsWith('Astc4x4')||name.startsWith('Bc7')?4:1;
 const blockBytes=name=>blockSize(name)>1?16:name==='R8Unorm'?1:name==='Rgba16Float'?8:4;
+const rowPitch=bytes=>Math.ceil(bytes/256)*256;
 const scalar=v=>{const b=new ArrayBuffer(4),d=new DataView(b);d.setUint32(0,v,true);return d.getFloat32(0,true);};
 const blend=b=>({srcFactor:choice(b.src),dstFactor:choice(b.dst),operation:choice(b.operation)});
 const stencil=f=>({compare:choice(f.compare),failOp:choice(f.fail),depthFailOp:choice(f.depth_fail),passOp:choice(f.pass)});
@@ -411,7 +424,7 @@ export class RingDevice {
   #scan(input) {
     const r=new FrameReader(input),count=r.length();
     if(count>(r.end-r.at)/4)fail('command length');
-    const frame={commands:new Array(count),offsets:new Uint32Array(count),reader:r},overlay=new Map();
+    const overlay=new Map(),frame={commands:new Array(count),offsets:new Uint32Array(count),reader:r,overlay};
     const state={frame,run:false,pass:false,index:0,ref:(kind,index,g)=>this.#reference(kind,index,g,overlay)};
     state.check=c=>this.#checkCommand(c,state,overlay);
     for(;state.index<count;state.index++) {
@@ -422,29 +435,20 @@ export class RingDevice {
     frame.bytes=r.blob(r.length());if(r.at!==r.end)fail('trailing bytes');return frame;
   }
   #encodedFrame(work) {
-    if(!work.encoded.staging)for(let slot=0;slot<2;slot++) {
+    const {bytes:input,encoded:{arenaLength,staging}}=work;
+    if(!staging)for(let slot=0;slot<2;slot++) {
       const plan=slot===0?this.#plan:this.#previous;
-      if(!plan||work.bytes.length!==plan.header.length+work.encoded.arenaLength+8)continue;
-      let same=true;
-      for(let i=0;i<plan.header.length;i++)if(work.bytes[i]!==plan.header[i]){same=false;break;}
-      if(!same)continue;
-      for(let i=0;i<8;i++)if(work.bytes[work.bytes.length-8+i]!==plan.footer[i]){same=false;break;}
-      if(!same)continue;
-      const frame=plan.frame,at=work.bytes.byteOffset+plan.header.length;
-      if(frame.bytes.buffer!==work.bytes.buffer||frame.bytes.byteOffset!==at)frame.bytes=new Uint8Array(work.bytes.buffer,at,work.encoded.arenaLength);
+      if(!plan||input.length!==plan.header.length+arenaLength+8)continue;
+      if(!matches(input,0,plan.header)||!matches(input,input.length-8,plan.footer))continue;
+      const frame=plan.frame,at=input.byteOffset+plan.header.length;
+      if(frame.bytes.buffer!==input.buffer||frame.bytes.byteOffset!==at)frame.bytes=new Uint8Array(input.buffer,at,arenaLength);
       frame.plan=plan;return frame;
     }
-    const r=new FrameReader(work.bytes,true),count=r.length(),end=r.end-work.encoded.arenaLength-8;
-    if(end<r.at||count>(end-r.at)/4)fail('encoder frame bounds');
-    r.at=end;const length=r.length();
-    if(length!==work.encoded.arenaLength)fail('encoder arena length');
-    const header=r.bytes.subarray(0,r.at),checksum=r.view.getBigUint64(r.end,true);
-    const matches=p=>r.live&&p?.checksum===checksum&&equal(header,p.header);
-    const plan=matches(this.#plan)?this.#plan:matches(this.#previous)?this.#previous:null;
-    if(r.live&&!plan&&checksum!==hash(header))fail('checksum mismatch');
-    const bytes=r.blob(length);if(r.at!==r.end)fail('trailing bytes');
+    const r=new FrameReader(input,true),count=r.length(),end=r.end-arenaLength-8;
+    if(count>(end-r.at)/4)fail('encoder frame bounds');
+    const header=r.header(arenaLength),bytes=r.blob(arenaLength);
     r.at=16;r.end=end;
-    return {reader:r,commands:[],count,bytes,direct:true,staging:work.encoded.staging,header,checksum,plan};
+    return {reader:r,commands:[],count,bytes,direct:true,staging,header};
   }
   #visit(r,s) {visitCommand(r.u32(),r,s);}
   #checkCommand(c,s,overlay) {
@@ -511,15 +515,13 @@ export class RingDevice {
     if(kind)this.#insert(overlay,kind,c.handle.index,{generation:this.#epoch,desc:c.desc??c.entries});
   }
   #preflight(frame) {
-    const textures=new Map(),limits=this.#raw.limits;
-    const texture=h=>textures.get(h.index)??this.#lookup('Texture',h).desc;
-    let buffers;if(computeCommands)buffers=new Map();
-    for(const c of frame.commands)if(c){
-      this.#preflightCommand(c,frame,textures,limits,texture);
-      if(computeCommands)preflightCompute(c,frame,buffers,limits,texture,h=>buffers.get(h.index)??this.#lookup('Buffer',h).desc,(f,r)=>this.#arena(f,r));
-    }
+    for(const c of frame.commands)if(c)this.#preflightCommand(c,frame,frame.overlay);
   }
-  #preflightCommand(c,frame,textures,limits,texture) {
+  #preflightCommand(c,frame,overlay) {
+      const limits=this.#raw.limits;
+      // The scan checked each handle at its use. A later Destroy in the
+      // same frame retires the handle but leaves its descriptor here.
+      const desc=(kind,h)=>overlay.get(kind)?.get(h.index)?.desc??this.#lookup(kind,h).desc;
       if(c.bytes)this.#arena(frame,c.bytes);
       if(c.source)this.#arena(frame,c.source);
       if(c.name==='CreateRenderPipeline'){this.#arena(frame,c.desc.vertex_entry);if(c.desc.fragment_entry)this.#arena(frame,c.desc.fragment_entry);}
@@ -528,16 +530,24 @@ export class RingDevice {
         if(c.anisotropy<1||c.anisotropy>16)fail('sampler anisotropy; fix: use 1..=16');
         if(c.anisotropy>1&&(d.min.name!=='Linear'||d.mag.name!=='Linear'||d.mipmap.name!=='Linear'))fail('anisotropic filter; fix: use linear min, mag, and mipmap filters');
       }
-      if(c.name==='CreateBuffer'&&number(c.desc.size)>limits.maxBufferSize)fail('buffer exceeds device limit');
+      if(c.name==='CreateBuffer') {
+        const {size,usage}=c.desc;
+        within(size,limits.maxBufferSize,
+          usage&8?'vertex buffer bytes':usage&4?'index buffer bytes':
+          usage&32?'storage buffer bytes':'buffer bytes');
+      }
       if(c.name==='CreateTexture'||mipCommands&&c.name==='CreateMipTexture') {
-        if(mipCommands) { c.desc.mips=c.levels??1;
-        if(c.desc.mips<1||c.desc.mips>Math.floor(Math.log2(Math.max(c.desc.size.width,c.desc.size.height)))+1||(c.desc.mips>1&&c.desc.samples.tag!==1))fail('texture mip count; fix: supply a single-sample mip chain'); }
-        textureUsage(c.desc.usage,globalThis.GPUTextureUsage);textures.set(c.handle.index,c.desc);
-        if(c.desc.size.width>limits.maxTextureDimension2D||c.desc.size.height>limits.maxTextureDimension2D)fail('texture exceeds device limit');
-        const most=limits.maxTextureArrayLayers;if(c.desc.layers>most)fail(`texture array layers exceed the device's ${most}; fix: ask for at most ${most} layers`);
+        const d=c.desc,side=Math.max(d.size.width,d.size.height);
+        if(mipCommands) {
+          d.mips=c.levels??1;
+          if(d.mips<1||d.mips>Math.floor(Math.log2(side))+1||(d.mips>1&&d.samples.tag!==1))fail('texture mip count; fix: supply a single-sample mip chain');
+        }
+        textureUsage(d.usage,globalThis.GPUTextureUsage);
+        within(side,limits.maxTextureDimension2D,'pixels per texture side');
+        within(d.layers,limits.maxTextureArrayLayers,'texture layers');
       }
       if(c.name==='WriteTexture'||(mipCommands&&c.name==='WriteTextureMip')) {
-        const d=texture(c.texture),r=c.region,mip=mipCommands?(c.mip??0):0,side=n=>Math.max(1,Math.floor(n/2**mip));
+        const d=desc('Texture',c.texture),r=c.region,mip=mipCommands?(c.mip??0):0,side=n=>Math.max(1,Math.floor(n/2**mip));
         const bs=blockSize(d.format.name),bpb=blockBytes(d.format.name),row=Math.ceil(r.width/bs)*bpb,rows=Math.ceil(r.height/bs);
         if(mipCommands&&c.name==='WriteTextureMip') {
           if(!(d.usage&2)||d.samples.tag!==1||d.format.name==='Depth32Float')fail('texture write usage; fix: use a single sample color COPY_DST texture');
@@ -547,13 +557,14 @@ export class RingDevice {
         if(bs>1&&(r.x%bs||r.y%bs||(r.width%bs&&r.x+r.width!==side(d.size.width))||(r.height%bs&&r.y+r.height!==side(d.size.height))))fail('compressed texture write alignment; fix: align region origin and interior extent to block size');
       }
       if(c.name==='ReadTexture') {
-        const d=texture(c.texture),bpp=blockBytes(d.format.name);
+        const d=desc('Texture',c.texture);
         if(!(d.usage&1)||d.samples.tag!==1||d.layers!==0)fail('readback usage; fix: use a single sample COPY_SRC texture that is no array');
         if(blockSize(d.format.name)>1)fail('readback usage; fix: use an uncompressed COPY_SRC texture');
-        if(Math.ceil(d.size.width*bpp/256)*256*d.size.height>limits.maxBufferSize)fail('readback exceeds buffer limit');
+        within(rowPitch(d.size.width*blockBytes(d.format.name))*d.size.height,
+          limits.maxBufferSize,'readback bytes (256-byte row alignment)','read a smaller texture');
       }
       if(c.name==='CopyTexture') {
-        const a=texture(c.source),b=texture(c.target),r=c.region;
+        const a=desc('Texture',c.source),b=desc('Texture',c.target),r=c.region;
         const plain=(d,usage)=>d.usage&usage&&!(d.usage&16)&&d.samples.tag===1&&d.layers===0;
         if(!plain(a,1)||!plain(b,2))fail('copy usage');
         if(a.format.name!==b.format.name||c.source.index===c.target.index)fail('copy textures');
@@ -563,15 +574,16 @@ export class RingDevice {
         const bs=blockSize(a.format.name);if(bs>1&&(r.x%bs||r.y%bs||c.x%bs||c.y%bs||r.width%bs||r.height%bs))fail('compressed copy alignment; fix: align copy origins and extent to block size');
       }
       if(c.name==='Present') {
-        const d=texture(c.target.texture??c.target.image.texture);
+        const d=desc('Texture',c.target.texture??c.target.image.texture);
         if(d.format.name==='Depth32Float'||d.samples.tag!==1||d.layers!==0)fail('present format; fix: present a single sample color texture that is no array');
         if(blockSize(d.format.name)>1)fail('present format; fix: present an uncompressed color texture');
       }
       if(c.name==='Present'&&c.target.name==='Surface') {
-        const s=this.#surfaces.get(c.target.surface),d=texture(c.target.texture);
+        const s=this.#surfaces.get(c.target.surface),d=desc('Texture',c.target.texture);
         if(!s)fail(`surface ${c.target.surface} absent; attach it`);
         if(d.size.width!==s.canvas.width||d.size.height!==s.canvas.height||d.format.name!=='Rgba8Unorm'||!(d.usage&1))fail('canvas copy contract');
       }
+      if(computeCommands)preflightCompute(c,frame,limits,desc,(f,r)=>this.#arena(f,r));
   }
   #start(work) {
     const {id,bytes}=work;let index=0,staged=work.objects;
@@ -674,18 +686,26 @@ export class RingDevice {
       // header match includes the arena length; payload bytes remain this turn's.
       // Two layouts cover alternating upload ranges without an unbounded cache.
       if(frame.reader.live&&!frame.staging&&(frame.keep??=!frame.commands.some(c=>c&&(computeCommands?['Destroy','ReadTexture','ReadBuffer']:['Destroy','ReadTexture']).includes(c.name)))){
-        this.#plan=frame.plan??{header:frame.header.slice(),checksum:frame.checksum,footer:work.bytes.slice(-8),frame,run:work.resume};
+        this.#plan=frame.plan??{header:frame.header.slice(),footer:work.bytes.slice(-8),frame,run:work.resume};
         this.#previous=work.previous;
         work.previous=null;
       }
     } catch(e) {
       for(const entries of work.objects.values())for(const entry of entries.values()){this.#dropUploads(entry.value);entry.value?.destroy?.();}
-      this.#validator?.finish(false);this.#reply(work.id,{name:'Fault',command_index:null,reason:`${e}; frame may have run part-way; applied ${work.written??0} write bytes and ${work.submitted??0} command buffers; creations unpublished; fix: repair the frame before resubmitting`});
+      this.#validator?.finish(false);
+      this.#fault(work,String(e));
       work.done=true;
     } finally {
-      const raw=this.#raw,epoch=this.#epoch;
-      this.#track(raw.popErrorScope().then(error=>{if(error&&raw===this.#raw&&!this.#dead)this.#reply(work.id,{name:'Fault',command_index:null,reason:`${error.message}; frame may have run part-way; applied ${work.written??0} write bytes and ${work.submitted??0} command buffers; creations ${work.committed?'published':'unpublished'}; fix: repair the validated frame in generation ${epoch}`});}),work);
+      const raw=this.#raw;
+      this.#track(raw.popErrorScope().then(error=>{
+        if(error&&raw===this.#raw&&!this.#dead)this.#fault(work,error.message);
+      }),work);
     }
+  }
+  #fault(work,message) {
+    const fix=message.includes('; fix: ')?'':`; fix: repair the frame in generation ${this.#epoch}`;
+    const reason=`${message}; frame may have run part-way; applied ${work.written} write bytes and ${work.submitted} command buffers; creations ${work.committed?'published':'unpublished'}${fix}`;
+    this.#reply(work.id,{name:'Fault',command_index:null,reason});
   }
   #recycle(work) {
     if(!work.done||work.readers||this.#dead||this.#closed)return;
@@ -772,7 +792,7 @@ export class RingDevice {
     switch(c.name) {
       case 'CreateBuffer':{
         const size=number(d.size);let buffer;
-        try{buffer=this.#raw.createBuffer({size,usage:((d.usage&3)<<2)|((d.usage&124)<<2)});}
+        try{buffer=this.#raw.createBuffer({size,usage:(d.usage&127)<<2});}
         catch(error){fail(`buffer allocation failed: ${error}; reduce the allocation or rebuild the device`);}
         if(d.usage&2)this.#uploadPool(buffer,size);
         return buffer;
@@ -824,8 +844,6 @@ export class RingDevice {
     const get=(kind,h)=>this.#lookup(kind,h,staged).value;let encoder,passId,tsSlot,tsTimed,tsFlushed=false,tsCount=0;
     const overlay=frame.direct?new Map():staged;
     const s={frame,index:0,run:true,pass:null,direct:frame.direct,defer:frame.direct?[]:null,ref:(kind,index,g)=>this.#reference(kind,index,g,overlay)};
-    const textures=new Map();
-    let buffers;if(computeCommands)buffers=new Map();
     const submitted=[null],uploads=[];
     const flush=()=>{if(encoder){
       submitted[0]=encoder.finish();this.#raw.queue.submit(submitted);work.submitted=(work.submitted??0)+1;encoder=undefined;
@@ -917,9 +935,7 @@ export class RingDevice {
       if(!s.direct)return command(c);
       const pass=s.pass;let cpass;if(computeCommands)cpass=s.cpass;
       this.#checkCommand(c,s,overlay);s.pass=pass;if(computeCommands)s.cpass=cpass;
-      const texture=h=>textures.get(h.index)??this.#lookup('Texture',h,staged).desc;
-      this.#preflightCommand(c,frame,textures,this.#raw.limits,texture);
-      if(computeCommands)preflightCompute(c,frame,buffers,this.#raw.limits,texture,h=>buffers.get(h.index)??this.#lookup('Buffer',h,staged).desc,(f,r)=>this.#arena(f,r));
+      this.#preflightCommand(c,frame,overlay);
       if(createKind(c)) {
         if(!frame.staging)fail('encoder creation metadata');
         this.#stage(c,frame,staged,scopes,s.index);this.#insert(overlay,createKind(c),c.handle.index,staged.get(createKind(c)).get(c.handle.index));return;
@@ -957,7 +973,7 @@ export class RingDevice {
 
   #readback(c,id,staged) {
     const entry=this.#lookup('Texture',c.texture,staged),d=entry.desc,{width,height}=d.size;
-    const bpp=d.format.name==='R8Unorm'?1:d.format.name==='Rgba16Float'?8:4,row=width*bpp,pitch=Math.ceil(row/256)*256;
+    const row=width*blockBytes(d.format.name),pitch=rowPitch(row);
     const raw=this.#raw,epoch=this.#epoch,buffer=raw.createBuffer({size:pitch*height,usage:9});
     const encoder=raw.createCommandEncoder();encoder.copyTextureToBuffer({texture:entry.value,aspect:d.format.name==='Depth32Float'?'depth-only':'all'},{buffer,bytesPerRow:pitch},{width,height});raw.queue.submit([encoder.finish()]);
     const live=()=>raw===this.#raw&&!this.#dead&&!this.#closed&&epoch===this.#epoch;

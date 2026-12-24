@@ -60,8 +60,8 @@ pub fn childless_needs_tracks(s: &BoxStyle) -> bool {
 }
 
 impl FragmentArena {
-    /// Reads the answer `id` for a parent that forwards no out-of-flow box. Releases it
-    /// and returns `None` when it has one.
+    /// Reads the answer `id` for a parent that forwards no out-of-flow box and no float.
+    /// Releases it and returns `None` when it has one.
     #[inline(always)]
     pub fn read_child(&self, id: FragmentId, style: &BoxStyle) -> Option<ChildSummary> {
         let (child, contained) = self.with(id, |f| {
@@ -74,7 +74,8 @@ impl FragmentArena {
                 bfc_block_offset: f.bfc_block_offset,
                 proof: f.proof,
             };
-            (child, f.out_of_flow.is_empty())
+            let contained = f.out_of_flow.is_empty() && f.exclusions_out.is_none();
+            (child, contained)
         });
         if !contained {
             self.release(id);

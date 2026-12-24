@@ -740,16 +740,18 @@ fn preview_keeps_column_rotations_in_paint() {
     };
     let p = plan(
         r#"component App:
+  state angle = -12.5
   view:
     column rotate=0 testId="flat":
       column rotate="30deg" testId="turned":
         text "Hello" testId="hello"
+      column rotate=angle testId="tilted"
 "#,
     );
     let bounds = Constraints::new(320 * 64, 640 * 64);
     let session = boot_selected(&p, 1, bounds, "/", 0., preview).unwrap();
     assert!(session.target("hello").is_some());
-    for (name, degrees) in [("flat", 0.), ("turned", 30.)] {
+    for (name, degrees) in [("flat", 0.), ("turned", 30.), ("tilted", -12.5)] {
         let id = session.target(name).unwrap();
         let declaration = session.node_site(id).unwrap().0;
         let row = session.reader().get(id).unwrap();
@@ -765,11 +767,11 @@ fn preview_keeps_column_rotations_in_paint() {
     let ordinary = DYNAMIC
         .admit_on(AdmissionHost::Portable, &p, |_, _| {})
         .unwrap();
-    assert_eq!(ordinary.missing["style.rotate"], 2);
+    assert_eq!(ordinary.missing["style.rotate"], 3);
 
     for attr in ["rotate=angle", r#"gesture="pan" rotate="x 30deg""#] {
         let p = plan(&format!(
-            "component App:\n  state angle = 0\n  view:\n    column {attr}\n"
+            "component App:\n  state angle = \"0deg\"\n  view:\n    column {attr}\n"
         ));
         let report = preview.admit(&p).unwrap();
         assert!(report.missing.contains_key("value.style.rotate"), "{attr}");

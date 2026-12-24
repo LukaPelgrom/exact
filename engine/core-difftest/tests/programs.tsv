@@ -2,7 +2,7 @@ family	equal	unit	differs	unverified	refused
 arithmetic	2	0	0	0	0
 controls	4	0	0	0	0
 corpus/actions	32	0	0	0	13
-corpus/components	38	0	1	8	1
+corpus/components	39	0	1	8	1
 corpus/counter.contract	1	0	0	0	0
 corpus/derives	5	0	0	0	0
 corpus/edge	31	0	12	12	0
@@ -111,6 +111,7 @@ case	corpus/components	"corpus/components/prop-sharing.contract: sharing preserv
 case	corpus/components	"corpus/components/props.contract: props follow"	equal
 case	corpus/components	"corpus/components/provide-inject.contract: provided values"	equal
 case	corpus/components	"corpus/components/provide-view-shadow.contract: a provided value keeps its defining scope under root view binders"	equal
+case	corpus/components	"corpus/components/slot-bindings.contract: selection belongs to the nearest group"	equal
 case	corpus/components	"corpus/components/slot-in-rows.contract: fills per row"	equal
 case	corpus/components	"corpus/components/state-fn.contract: state values leave function calls intact"	equal
 case	corpus/components	"corpus/components/tab-eligibility.contract: literal panels defer across components and fills, stopping at a route"	equal

@@ -83,6 +83,7 @@ impl MeasureLeaf for TextLeaf {
                 known[1].unwrap_or(block),
             ],
             has_natural_size: true,
+            compresses: false,
             contributions,
             ratio: None,
             baseline,
@@ -104,6 +105,7 @@ impl MeasureLeaf for FixedLeaf {
         Ok(LeafMetrics {
             size: [known[0].unwrap_or(w), known[1].unwrap_or(h)],
             has_natural_size: true,
+            compresses: false,
             contributions: [
                 MinMaxSizes {
                     min_content: w,

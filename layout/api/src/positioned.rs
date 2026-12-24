@@ -322,8 +322,7 @@ impl PositionedFit {
                     .expect("measured positioned content");
                 space.fix_positioned_inline(style, size, fit.block);
             } else {
-                space.available[0] =
-                    Available::Definite(offer.min(sizes.max_content).max(sizes.min_content));
+                space.available[0] = Available::Definite(sizes.fit(space.available[0]));
             }
             return None;
         }

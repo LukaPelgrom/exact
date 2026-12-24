@@ -44,8 +44,9 @@ export function norm(c, v) {
 export const has = (c, kind) => Object.hasOwn(c.on, kind);
 // A reader receives the control's value; a press, key or blur handler does not.
 export const read = (c) => has(c, 'input') || has(c, 'change');
-// The page keeps no record of a text field with no value, or with a constant one that nothing reads (§1).
-const plain = (c) => c.unbound || (c.kind === 'text' && c.literal !== undefined && !read(c));
+// The page keeps no record of a control with no value, or with a constant one that nothing reads. A press on a
+// checkbox, range or select still writes, and so does a select whose place in the page can change (§7).
+const plain = (c) => c.unbound || (c.literal !== undefined && !read(c) && (c.kind === 'text' || !has(c, 'press') && !(c.kind === 'select' && c.moves)));
 // The door every delivery passes: mounted, enabled, and in a pane that can act.
 export const usable = (c) => c.mounted && c.enabled && c.shown;
 // The app's value for a control: a slot, a literal, or a value derived from slots.

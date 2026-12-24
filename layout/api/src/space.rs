@@ -892,32 +892,29 @@ impl SpaceInterner {
             self.values.get(other).expect("unknown space").hash
         });
     }
-    #[inline]
+    /// Whether that was the last reference. Public for tests.
     pub fn release(&mut self, id: SpaceId) -> bool {
-        let entry = self.values.get_mut(&id.0).expect("unknown space");
-        entry.refs -= 1;
-        if entry.refs > 0 {
-            return false;
-        }
-        let entry = self.values.remove(&id.0).unwrap();
-        self.remove_key(id, entry.hash);
-        true
+        self.release_edges(id);
+        self.get(id).is_none()
     }
     #[inline]
     pub fn release_edges(
         &mut self,
         id: SpaceId,
     ) -> (Option<ExclusionSpaceId>, Option<BreakTokenId>) {
-        let entry = self.values.get_mut(&id.0).expect("unknown space");
-        let edges = if (entry.compact[0] & RARE_COMPACT_BIT) != 0 {
-            (entry.value.exclusions, entry.value.incoming_break)
-        } else {
-            (None, None)
-        };
-        entry.refs -= 1;
-        if entry.refs == 0 {
-            let entry = self.values.remove(&id.0).unwrap();
-            self.remove_key(id, entry.hash);
+        let mut edges = (None, None);
+        let hash = self.values.vacate(&id.0, |slot| {
+            let entry = slot.as_mut().expect("unknown space");
+            if (entry.compact[0] & RARE_COMPACT_BIT) != 0 {
+                edges = (entry.value.exclusions, entry.value.incoming_break);
+            }
+            entry.refs -= 1;
+            let hash = (entry.refs == 0).then_some(entry.hash)?;
+            *slot = None;
+            Some(hash)
+        });
+        if let Some(hash) = hash {
+            self.remove_key(id, hash);
         }
         edges
     }

@@ -445,6 +445,20 @@ impl Operations {
 /// Two boxes without a partner at one place of their parents' lists, the old one first.
 type Unpaired = [Option<(SceneKey, Visit)>; 2];
 
+fn unpaired(
+    (id, f): (FragmentId, &Fragment),
+    child: &PlacedChild,
+    parent: SceneKey,
+    ordinal: usize,
+) -> Option<(SceneKey, Visit)> {
+    let place = Placement {
+        parent: Some(parent),
+        offset: child.offset,
+        ordinal,
+    };
+    Some((key(f), Visit { id, place }))
+}
+
 #[inline(always)]
 fn patched_below(patches: &Option<DiffOverrides<'_>>, f: &Fragment) -> bool {
     let patches = patches.as_ref();
@@ -488,6 +502,50 @@ struct Walk<'a, 'b> {
     room: usize,
 }
 impl<'a> Walk<'a, '_> {
+    /// Compares children that share an index, from `idx` on, each with all below it, up to
+    /// the first two that are different boxes. `plain`: equal entries hold equal boxes.
+    #[inline(always)]
+    fn pairs(
+        &mut self,
+        [olds, news]: [&[PlacedChild]; 2],
+        (parent, plain): (SceneKey, bool),
+        idx: &mut usize,
+    ) -> Unpaired {
+        for (o, n) in olds.iter().zip(news) {
+            if self.room == 0 {
+                break;
+            }
+            let ordinal = *idx;
+            *idx += 1;
+            self.room -= 1;
+            if !(plain && o == n) {
+                let old = resolve_old(self.store, self.patches, o.fragment);
+                let new = (n.fragment, frag(self.store, n.fragment));
+                if key(old.1) != key(new.1) {
+                    return [
+                        unpaired(old, o, parent, ordinal),
+                        unpaired(new, n, parent, ordinal),
+                    ];
+                }
+                if o.offset != n.offset {
+                    let op = ReceiptOp::Replace {
+                        key: key(new.1),
+                        parent: Some(parent),
+                        offset: n.offset,
+                    };
+                    self.ops.push(self.direct, op);
+                }
+                if compare_box(old, new, self.patches, self.ops, self.direct) {
+                    let below = self.below(old, new, 0);
+                    if !matches!(below, [None, None]) {
+                        return below;
+                    }
+                }
+            }
+        }
+        [None, None]
+    }
+
     /// Compares the children of a box from `idx` on, each with all below it, up to the
     /// first place where the two lists hold different boxes. `lists` takes what is left.
     fn below(
@@ -497,21 +555,18 @@ impl<'a> Walk<'a, '_> {
         mut idx: usize,
     ) -> Unpaired {
         let (before, after) = (&old.1.children, &new.1.children);
-        let len = before.len().max(after.len());
-        // Equal entries hold equal boxes where no boundary below was patched.
         let plain = !patched_below(self.patches, old.1);
-        let shares = plain && len > crate::child_list::INLINE_LIST_CAP;
-        let (at, parent) = (self.lists.len(), Some(key(new.1)));
-        let edge = |(id, f): (FragmentId, &Fragment), offset, ordinal| {
-            let place = Placement {
-                parent,
-                offset,
-                ordinal,
-            };
-            Some((key(f), Visit { id, place }))
+        let (at, parent) = (self.lists.len(), key(new.1));
+        let mut found = [None, None];
+        let few = before.inline_slice().zip(after.inline_slice());
+        let len = if let Some((olds, news)) = few.filter(|(a, b)| a.len() == b.len() && idx == 0) {
+            found = self.pairs([olds, news], (parent, plain), &mut idx);
+            olds.len()
+        } else {
+            before.len().max(after.len())
         };
-        let mut unpaired = [None, None];
-        while idx < len && self.room > 0 {
+        let shares = plain && len > crate::child_list::INLINE_LIST_CAP;
+        while idx < len && self.room > 0 && matches!(found, [None, None]) {
             if shares && idx % CHUNK_SIZE == 0 && before.chunk_ptr_eq(after, idx / CHUNK_SIZE) {
                 idx += CHUNK_SIZE;
                 self.room -= 1;
@@ -521,46 +576,19 @@ impl<'a> Walk<'a, '_> {
                 let chunk = list.chunk_slice(idx / CHUNK_SIZE);
                 chunk.get(idx % CHUNK_SIZE..).unwrap_or(&[])
             });
-            for (o, n) in olds.iter().zip(news) {
-                let ordinal = idx;
-                idx += 1;
-                self.room -= 1;
-                if !(plain && o == n) {
-                    let old = resolve_old(self.store, self.patches, o.fragment);
-                    let new = (n.fragment, frag(self.store, n.fragment));
-                    if key(old.1) != key(new.1) {
-                        unpaired = [edge(old, o.offset, ordinal), edge(new, n.offset, ordinal)];
-                        break;
-                    }
-                    if o.offset != n.offset {
-                        let op = ReceiptOp::Replace {
-                            key: key(new.1),
-                            parent,
-                            offset: n.offset,
-                        };
-                        self.ops.push(self.direct, op);
-                    }
-                    if compare_box(old, new, self.patches, self.ops, self.direct) {
-                        unpaired = self.below(old, new, 0);
-                    }
-                }
-                if self.room == 0 || !matches!(unpaired, [None, None]) {
-                    break;
-                }
-            }
+            found = self.pairs([olds, news], (parent, plain), &mut idx);
             if olds.is_empty() || news.is_empty() {
-                let old = olds
-                    .first()
-                    .map(|c| (resolve_old(self.store, self.patches, c.fragment), c));
-                let new = news
-                    .first()
-                    .map(|c| ((c.fragment, frag(self.store, c.fragment)), c));
-                unpaired = [old, new].map(|side| side.and_then(|(f, c)| edge(f, c.offset, idx)));
+                let old = olds.first().map(|c| {
+                    let old = resolve_old(self.store, self.patches, c.fragment);
+                    unpaired(old, c, parent, idx)
+                });
+                let new = news.first().map(|c| {
+                    let new = (c.fragment, frag(self.store, c.fragment));
+                    unpaired(new, c, parent, idx)
+                });
+                found = [old.flatten(), new.flatten()];
                 idx += 1;
                 self.room -= 1;
-            }
-            if !matches!(unpaired, [None, None]) {
-                break;
             }
         }
         if idx < len {
@@ -572,7 +600,7 @@ impl<'a> Walk<'a, '_> {
             };
             self.lists.insert(at, rest);
         }
-        unpaired
+        found
     }
 }
 

@@ -26,7 +26,7 @@ const ROLES: [Role; 7] = [
 /// kind; any other may be any kind of value, or empty (no part at all). Read
 /// exactly, at any length, by the slots each prefix can leave filled: those
 /// reachable from the start, and those from which the rest still reads.
-pub(super) fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
+pub(super) fn literal_roles(tokens: &[&str], hole: char) -> Vec<(bool, bool)> {
     // What a computed part's own text settles: a quoted one is a name, a
     // function's (`steps(${n}, …)`, in any case) an easing. Any other may be
     // any kind of value — its literal text says nothing for certain (`${x}ms`
@@ -95,7 +95,7 @@ pub(super) fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, 
     for i in 0..n {
         let next: HashSet<Slots> = forward[i]
             .iter()
-            .flat_map(|s| step(s, tokens[i].1).into_iter().map(|(t, _)| t))
+            .flat_map(|s| step(s, tokens[i]).into_iter().map(|(t, _)| t))
             .collect();
         forward[i + 1] = next;
     }
@@ -107,7 +107,7 @@ pub(super) fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, 
         let keep: HashSet<Slots> = forward[i]
             .iter()
             .filter(|s| {
-                step(s, tokens[i].1)
+                step(s, tokens[i])
                     .iter()
                     .any(|(t, _)| alive[i + 1].contains(t))
             })
@@ -119,7 +119,7 @@ pub(super) fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, 
         .map(|i| {
             let mut roles = (false, false);
             for s in &alive[i] {
-                for (t, named) in step(s, tokens[i].1) {
+                for (t, named) in step(s, tokens[i]) {
                     if alive[i + 1].contains(&t) {
                         if named {
                             roles.0 = true;
@@ -132,24 +132,4 @@ pub(super) fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, 
             roles
         })
         .collect()
-}
-
-/// `s` split at `sep` outside parentheses, each piece with its byte offset
-/// (plus `base`), as `motion`'s `split_top_level` splits.
-pub(super) fn split_top(s: &str, sep: char, base: usize) -> Vec<(usize, &str)> {
-    let mut out = Vec::new();
-    let (mut depth, mut start) = (0i32, 0);
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if c == sep && depth == 0 => {
-                out.push((base + start, &s[start..i]));
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push((base + start, &s[start..]));
-    out
 }

@@ -282,8 +282,8 @@ pub(super) fn try_patch_prev_flex(
     let mut dirty = [0usize; 4];
     let mut dirty_len = 0usize;
     for (i, &ch) in kids.iter().enumerate() {
-        let placed = ctx.arena.prev_child_at(pf, i, ch);
-        if !placed.is_some_and(|(id, _)| cold.stands(ctx, ch, id, laid_out)) {
+        let (placed, _) = ctx.arena.prev_child_at(pf, i, ch)?;
+        if !cold.stands(ctx, ch, placed, laid_out) {
             // Its width stays only with its style.
             if dirty_len == dirty.len()
                 || (is_row_wrap && dirty_len == 1)
@@ -1030,8 +1030,28 @@ pub(super) fn solve_child_container(
             return solved;
         }
     }
-    let kind = QuestionKind::Layout(*child_space);
-    match cold.answer_generally(child, display.child_solver(), kind, depth, budget)? {
+    answer_container_generally((child, info), child_space, ctx, cold, budget, depth)
+}
+
+#[inline(never)]
+fn answer_container_generally(
+    (child, info): (NodeKey, &NodeInfo<'_>),
+    space: &ConstraintSpace,
+    ctx: &StepContext<'_>,
+    cold: &mut ColdContext<'_>,
+    budget: &mut Budget,
+    depth: u8,
+) -> Option<FragmentId> {
+    let s = info.style;
+    // A grid repeats rows up to a percentage limit, which counts as none in its base size.
+    if space.fixed[1].is_none() && s.grid_container.auto_repeat[1].is_some() {
+        let calc = ctx.tree.calc_table();
+        if s.min_size[1].reads_basis(calc) || s.max_size[1].reads_basis(calc) {
+            return None;
+        }
+    }
+    let kind = QuestionKind::Layout(*space);
+    match cold.answer_generally(child, s.display.child_solver(), kind, depth, budget)? {
         FrameAnswer::Layout(id) => Some(id),
         FrameAnswer::Intrinsic(_) => None,
     }

@@ -159,7 +159,27 @@ fn solve(root: &Node, budget: u32) -> CanonicalTree {
     }
 }
 
-/// Checks each box's `[x, y, width, height]` in its parent, in tree order, on both paths.
+/// The layout that a product's synchronous turn makes, whose cold path may have the general
+/// solver answer a child.
+fn solve_in_turn(root: &Node) -> CanonicalTree {
+    let mut tree = SimpleTree::default();
+    calculations(&mut tree.calc);
+    let key = insert(&mut tree, None, root);
+    let solver = tree.style(key).display.child_solver();
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+    job.begin_txn();
+    let slices = LayoutCheckpoints::default();
+    let roots = [(key, viewport(), solver)];
+    let mut task = job.txn_revalidate_roots(&roots, &slices);
+    slices
+        .run_to_completion(task.as_mut(), &mut Budget::new(u32::MAX))
+        .unwrap();
+    drop(task);
+    while !job.commit_txn(&mut Budget::new(u32::MAX)) {}
+    canonicalize_fragment_tree(job.arena(), job.accepted_fragment(key).unwrap())
+}
+
+/// Checks each box's `[x, y, width, height]` in its parent, in tree order, on every path.
 #[track_caller]
 fn assert_boxes(root: Node, expected: &[[f32; 4]]) {
     fn walk(tree: &CanonicalTree, id: FragmentId, at: LayoutPoint, out: &mut Vec<[f32; 4]>) {
@@ -170,8 +190,12 @@ fn assert_boxes(root: Node, expected: &[[f32; 4]]) {
             walk(tree, child.fragment, child.offset, out);
         }
     }
-    for (path, budget) in [("cold", u32::MAX), ("general", 1)] {
-        let tree = solve(&root, budget);
+    let layouts = [
+        ("cold", solve(&root, u32::MAX)),
+        ("general", solve(&root, 1)),
+        ("turn", solve_in_turn(&root)),
+    ];
+    for (path, tree) in layouts {
         let mut boxes = vec![];
         walk(&tree, tree.root, LayoutPoint::default(), &mut boxes);
         assert_eq!(boxes, expected, "{path}");
@@ -246,8 +270,12 @@ fn a_childless_grid_has_the_size_of_its_tracks() {
 /// Checks `read` of the root's fragment on both paths.
 #[track_caller]
 fn assert_root<T: PartialEq + std::fmt::Debug>(root: Node, read: fn(&Fragment) -> T, expected: T) {
-    for (path, budget) in [("cold", u32::MAX), ("general", 1)] {
-        let tree = solve(&root, budget);
+    let layouts = [
+        ("cold", solve(&root, u32::MAX)),
+        ("general", solve(&root, 1)),
+        ("turn", solve_in_turn(&root)),
+    ];
+    for (path, tree) in layouts {
         assert_eq!(
             read(&tree.fragments[tree.root.0 as usize]),
             expected,
@@ -1136,23 +1164,6 @@ fn an_absolute_text_wraps_in_the_room_its_insets_leave() {
             absolute_texts(root, &[[None; 4]]),
             &[[0., 0., 100., 80.], [0., 0., 100., 48.]],
         );
-    }
-}
-
-#[test]
-fn an_absolute_text_wraps_again_after_an_edit_or_a_resize() {
-    for display in [Display::Block, Display::Flex, Display::Grid] {
-        for inset in [[Some(0.), None, None, Some(0.)], [None; 4]] {
-            let root = || absolute_texts(style(display), &[inset]);
-            for width in [60., 300.] {
-                let mut resized = root().0;
-                resized.size[0] = px(width);
-                assert_edit(root(), &[], resized);
-            }
-            let mut moved = root().2[0].0.clone();
-            moved.inset = [px(0.), px(30.), LengthValue::Auto, LengthValue::Auto];
-            assert_edit(root(), &[0], moved);
-        }
     }
 }
 

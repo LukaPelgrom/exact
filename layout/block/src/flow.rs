@@ -352,7 +352,8 @@ impl Child {
         if !bfc {
             space.clearance_floor = f.space.clearance_floor;
         }
-        let shrink = float || justify.fits_content();
+        // A replaced box fits itself: without a natural size it takes the offer.
+        let shrink = float || justify.fits_content() && !s.leaf_sizing.is_replaced();
         let band = bfc && !float && !f.rects().is_empty() && s.uses_stretch(0);
         let automatic = !orthogonal && s.size[0] == LengthValue::Auto;
         let stretch = automatic

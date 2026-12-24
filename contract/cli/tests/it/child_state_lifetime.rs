@@ -9,6 +9,8 @@ use crate::exact_runner::{
 };
 use exact_kernel_style::PropId;
 
+mod repeated_fills;
+
 /// `items()` answers on the first delivery. `wait()` defers its reply.
 struct Items;
 

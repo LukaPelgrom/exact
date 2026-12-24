@@ -58,6 +58,94 @@ fn published(state: &str, actions: &str, view: &str) -> (String, Vec<String>) {
     (html, needs)
 }
 
+#[test]
+fn seeded_login_form_needs_both_roles_and_a_password_submit() {
+    let fields = r#"      input autocomplete="username" aria-label="User"
+      input type="password" autocomplete="current-password" submit=send aria-label="Password"
+      text count.toString()
+"#;
+    let check = |view: &str, paired| {
+        let (html, _) = published(
+            "  state count = 0\n",
+            "  action send\n    count = count + 1\n",
+            view,
+        );
+        assert_eq!(html.contains(" form=\""), paired, "{view}");
+        assert_eq!(html.contains("<button"), paired, "{view}");
+        assert_eq!(
+            html.contains("getRootNode().activeElement"),
+            paired,
+            "{view}"
+        );
+    };
+    check(fields, true);
+    check(&fields.replace("username", "email"), true);
+    check(
+        &fields.replace("input autocomplete", "input submit=send autocomplete"),
+        true,
+    );
+    check(
+        &fields.replace("input type", "column\n        input type"),
+        true,
+    );
+    for unrelated in [
+        fields.replace("username", "off"),
+        fields.replace("current-password", "new-password"),
+        fields.replace("username", "section-other username"),
+        fields.replace("input type", "if count == 0\n        input type"),
+        fields.replace(" submit=send", ""),
+    ] {
+        check(&unrelated, false);
+    }
+}
+
+#[test]
+fn snapshot_without_login_ships_no_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path();
+    let manifest = serde_json::json!({
+        "app": {"id": "dev.exact.login", "name": "Login"},
+        "web": {"url_states": ["/", "/counter", "/login"], "snapshots": {}}
+    });
+    std::fs::write(app.join("app.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        app.join("app.contract"),
+        r#"routes nav:
+  home "/" render=build
+  login "/login" render=build
+  counter "/counter" render=build
+component App:
+  state count = 0
+  action send:
+    count = count + 1
+  view:
+    column:
+      if top(nav).name == "login":
+        input autocomplete="username" aria-label="User"
+        input type="password" autocomplete="current-password" submit=send aria-label="Password"
+        text count.toString()
+      elif top(nav).name == "counter":
+        button "Add" press=send
+        text count.toString()
+      else:
+        text "Home"
+"#,
+    )
+    .unwrap();
+    let out = app.join("site");
+    let result = crate::build_unmeasured(&crate::Build {
+        app: app.into(),
+        out: out.clone(),
+        development: false,
+        fragment: None,
+    });
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+    let html = |path: &str| std::fs::read_to_string(out.join(path)).unwrap();
+    assert!(html("login/index.html").contains(" form=\""));
+    assert!(!html("index.html").contains("<script"));
+    assert!(!html("counter/index.html").contains("getRootNode().activeElement"));
+}
+
 /// The control writer is linked by a control that writes and by nothing else
 /// (LLP 1172.011.000 §7). Each seed adds the one fact that makes a control
 /// write, and the same check then finds the writer.
@@ -140,6 +228,52 @@ fn seeded_constant_text_nothing_reads_is_not_managed() {
         assert!(managed("value=\"set\" input=note"));
         assert!(managed("value=\"set\" change=note"));
         assert!(managed("value=draft keydown=note"));
+    }
+}
+
+/// Only the first control has a handler. Its sibling always links the writer,
+/// so the report must follow the first control's own row (LLP 1172.011.000 §7).
+#[test]
+fn seeded_settle_is_reported_only_for_a_managed_choice() {
+    let states = "  state draft = \"2024-02-29T12:30\"\n  state on = false\n  state pick = \"a\"\n  state last = \"\"\n";
+    let actions = "  action note(text: string)\n    last = text\n  action bump\n    last = \"p\"\n";
+    let options = ":\n        option \"a\" value=\"a\"\n        option \"b\" value=\"b\"";
+    for (tag, kind, constant, bound, body) in [
+        (
+            "input",
+            " type=\"checkbox\"",
+            "checked=true",
+            "checked=on",
+            "",
+        ),
+        ("select", "", "value=\"b\"", "value=pick", options),
+        (
+            "input",
+            " type=\"datetime-local\"",
+            "value=\"2024-02-29T12:30\"",
+            "value=draft",
+            "",
+        ),
+    ] {
+        let settles = |field: &str| {
+            let (html, needs) = published(
+                states,
+                actions,
+                &format!(
+                    "      {tag}{kind} {field} aria-label=\"Choice\"{body}\n      input value=draft aria-label=\"Bound\"\n      text last\n"
+                ),
+            );
+            assert!(html.contains("function controlRepair("), "{html}");
+            let marked = html.contains(&format!("{{tag:'{tag}',control:1,key:'n1'"))
+                || html.contains("n1._control=1");
+            let settles = needs.iter().any(|part| part == "settle");
+            assert_eq!(settles, marked, "{tag}{kind} {field}");
+            settles
+        };
+        assert!(!settles("keydown=note"));
+        assert!(!settles(&format!("{constant} keydown=note blur=bump")));
+        assert!(settles(&format!("{constant} press=bump")));
+        assert!(settles(&format!("{bound} keydown=note")));
     }
 }
 
@@ -439,7 +573,7 @@ fn admitted_writer(plan: &Plan, hooks: &Hooks, render: Render) -> String {
     let mut cold = ColdControls::default();
     (cold.press, cold.reader) = (render.press, true);
     cold.cut(plan, hooks);
-    cold_doors(&mut recorder, cold, &[], true, false);
+    cold_doors(&mut recorder, cold, &[], true, false, None);
     [
         recorder,
         cold.activation(),
@@ -635,7 +769,7 @@ fn recorder_samples_the_kinds_of_field_its_plan_has() {
     let mut cold = ColdControls::default();
     (cold.press, cold.reader) = (true, true);
     let mut uncut = String::new();
-    cold_doors(&mut uncut, cold, &[], true, false);
+    cold_doors(&mut uncut, cold, &[], true, false, None);
     assert_eq!(sampled(&uncut), format!("{NOT_TEXT},textarea"));
     assert!(
         uncut.contains("if(n===active)last=n;else edit(n);"),

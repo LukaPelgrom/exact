@@ -149,3 +149,42 @@ fn validator_rejects_safe_arith_bounds_tighter_than_domain() {
         "unexpected validation error: {err}"
     );
 }
+
+/// A variant's tag does not tell two payloads apart: `Pick.One(1)` is not
+/// `Pick.One(2)`, so a claim that compares a payload is not certified by tag.
+#[test]
+fn an_enum_payload_is_not_certified_by_its_tag() {
+    let src = r#"
+enum Pick = Nothing | One(id: number)
+
+component App:
+  state pick: Pick = Pick.Nothing
+  after "choose" "the other one":
+    expect pick == Pick.One(2)
+  after "clear" "nothing":
+    expect pick == Pick.Nothing
+  action choose:
+    pick = Pick.One(1)
+  action clear:
+    pick = Pick.Nothing
+  view:
+    column:
+      button press=choose:
+        text "choose"
+      button press=clear:
+        text "clear"
+"#;
+    let (file, expanded) = parse_and_expand(src);
+    let comp = &file.components[0];
+    let verdict = |n: usize| {
+        let property = &comp.properties[n];
+        certify_property(&file, &expanded, comp, property, &BTreeSet::new())
+    };
+    let other = verdict(0);
+    assert!(matches!(other, CertVerdict::Unknown { .. }), "{other:?}");
+    let nothing = verdict(1);
+    assert!(
+        matches!(nothing, CertVerdict::Checked { .. }),
+        "{nothing:?}"
+    );
+}

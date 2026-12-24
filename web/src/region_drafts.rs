@@ -103,8 +103,10 @@ pub(super) fn split_drafts(
         let tables = local.member_tables.as_deref().unwrap_or_default();
         let code = &local.region_view_code;
         let materials = projection::props::install_materials(&selected_plan);
-        let view =
-            format!("(()=>{{{materials}{tables}{row_tables}{helpers}{code}return ({view});}})()");
+        let login = crate::control::submit::split_guard(&selected_plan);
+        let view = format!(
+            "(()=>{{{materials}{login}{tables}{row_tables}{helpers}{code}return ({view});}})()"
+        );
         raw_templates.insert(name.clone(), view);
         selections.insert(name, selected);
     }

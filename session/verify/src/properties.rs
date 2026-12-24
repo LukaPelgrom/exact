@@ -193,8 +193,8 @@ fn eval_over_walk(
         );
     }
     for &(state, arrival) in &targets {
-        let cur = slot_env(comp, &state.writes);
-        let old = arrival.map(|a| slot_env(comp, &walk.states[a.parent].writes));
+        let cur = slot_env(&state.writes);
+        let old = arrival.map(|a| slot_env(&walk.states[a.parent].writes));
         for expr in exprs {
             match eval_expr(expr, comp, &cur, old.as_ref(), 0) {
                 Ok(Val::Bool(true)) => {}
@@ -266,13 +266,10 @@ enum Val {
     None,
 }
 
-fn slot_env(comp: &Component, writes: &BTreeMap<String, String>) -> BTreeMap<String, Val> {
+/// The states the walk has recorded. A property that reads one it has not recorded is
+/// unknown, never judged on the initial value.
+fn slot_env(writes: &BTreeMap<String, String>) -> BTreeMap<String, Val> {
     let mut env = BTreeMap::new();
-    for s in &comp.states {
-        if let Ok(v) = eval_literal(&s.expr) {
-            env.insert(s.name.clone(), v);
-        }
-    }
     for (slot, raw) in writes {
         let short = slot.rsplit('.').next().unwrap_or(slot.as_str());
         let val = parse_written(raw);
@@ -280,24 +277,6 @@ fn slot_env(comp: &Component, writes: &BTreeMap<String, String>) -> BTreeMap<Str
         env.insert(short.to_string(), val);
     }
     env
-}
-
-fn eval_literal(expr: &Expr) -> Result<Val, String> {
-    match expr {
-        Expr::Number(n, _) => Ok(Val::Num(*n)),
-        Expr::Bool(b, _) => Ok(Val::Bool(*b)),
-        Expr::Str(s, _) => Ok(Val::Str(s.clone())),
-        Expr::None(_) => Ok(Val::None),
-        Expr::EnumVariant { enum_name, variant, .. } => {
-            Ok(Val::Str(format!("{enum_name}.{variant}")))
-        }
-        Expr::Unary(UnOp::Neg, x, _) => match eval_literal(x)? {
-            Val::Num(n) => Ok(Val::Num(-n)),
-            _ => Err("non-numeric literal".into()),
-        },
-        Expr::Typed(inner, ..) => eval_literal(inner),
-        _ => Err("non-literal state initializer".into()),
-    }
 }
 
 fn parse_written(raw: &str) -> Val {
@@ -348,9 +327,9 @@ fn eval_expr(
         Expr::Bool(b, _) => Ok(Val::Bool(*b)),
         Expr::Str(s, _) => Ok(Val::Str(s.clone())),
         Expr::None(_) => Ok(Val::None),
-        Expr::EnumVariant { enum_name, variant, .. } => {
-            Ok(Val::Str(format!("{enum_name}.{variant}")))
-        }
+        // The walk holds an enum in the engine's stored form, which no text
+        // spelling of the variant equals: say unknown, never a wrong verdict.
+        Expr::EnumVariant { .. } => Err("an enum value, which properties do not compare".into()),
         Expr::Typed(inner, ..) => eval_expr(inner, comp, env, old, depth + 1),
         Expr::Ident(name, _) => {
             if let Some(v) = env.get(name) {

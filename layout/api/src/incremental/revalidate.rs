@@ -267,6 +267,11 @@ impl LayoutJob {
                         // A flex parent may consume sizing keywords that are
                         // invalid when this child is asked as a root.
                         || self.tree.has_unread_keywords(node)
+                        // Its parent measured no content of a box without children.
+                        || !self.tree.children(node).is_empty()
+                            && obs.accepted().is_some_and(|id| {
+                                self.state.arena.with(id, |f| f.children.is_empty())
+                            })
                         // The parent asks for it at a given height as well, now that its
                         // content can be another there.
                         || breaks_at_content_height(&self.tree, &self.state.arena, node)

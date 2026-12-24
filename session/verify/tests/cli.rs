@@ -1494,3 +1494,6 @@ test "unmatched"
     assert_eq!(claims[3]["verdict"], "unknown");
     assert_eq!(claims[3]["obligation"], missing[0]);
 }
+
+#[path = "support/enum_properties.rs"]
+mod enum_properties;

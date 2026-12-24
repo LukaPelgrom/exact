@@ -788,11 +788,13 @@ module:
   async lookup(id: string) -> WordReply
 ```
 
-If your provider can import `Lexicon` from the platform's `SDK/Lexicon/`
-directory, put the conversion in `modules/words/apple/Words.swift` for
-both hosts. If the package needs its own build, use the
-[static framework](#keep-sqlitedata-dependencies-inside-a-static-framework)
-below.
+Put the `Lexicon` package in `modules/words/ios/SDK/Lexicon/` for iOS
+and `modules/words/macos/SDK/Lexicon/` for macOS. [Pin its dependencies](#pin-swift-dependencies)
+in `modules/Package.resolved`. For C imports such as `GRDBSQLite`, select
+an Xcode whose `xcrun swift build --help` lists `swiftbuild` under
+`--build-system`. Exact reads the module maps and header paths from
+Swift Build’s `manifest.pif` and passes them to Swift.
+Use the same provider in `modules/words/apple/Words.swift` on both hosts.
 
 ```swift
 import ExactAppModules
@@ -885,11 +887,11 @@ with a nullable value. Pass `tag: nil` explicitly there.
 
 ### Keep SQLiteData dependencies inside a static framework
 
-If the provider build reports `missing required module 'GRDBSQLite'`,
-build the query and conversion together outside the app. This also lets
-you build the dependencies for an earlier OS than the app. For example,
-with SQLiteData 1.13.0 and Swift 6.4, building for macOS 13 avoids an
-availability error in `PerceptionCore` while the app targets macOS 14.
+If a dependency needs an earlier deployment target than the app,
+build the query and conversion together in a static framework. For
+example, with SQLiteData 1.13.0 and Swift 6.4, building for macOS 13
+avoids an availability error in `PerceptionCore` while the app targets
+macOS 14.
 
 Create `WordReader/` next to `Lexicon/`. In `WordReader/Package.swift`,
 enable library evolution so the public interface can omit the internal
@@ -1536,6 +1538,37 @@ modal GTK dialog, `WriteText` for `clipboard.write` or `RequestCamera` for
 granted, the module's view calls `events.camera(mode, receive)` to stream
 frames or scan barcodes. A second presentation while one is pending returns
 a busy error.
+
+### Continue audio playback on iOS
+
+If a Swift module plays an alarm that should keep sounding after the
+screen locks, request background audio in `app.json`.
+
+```json
+{
+  "app": { "name": "AlarmDemo", "id": "com.example.alarmdemo" },
+  "packages": ["local/alarm"],
+  "host": { "ios": { "backgroundModes": ["audio"] } }
+}
+```
+
+Call the module from the app so the builder links the player. Listing
+the package alone leaves it unlinked. Leave out `link` when using the
+installed module SDK.
+
+Build a standalone app. The builder writes `audio` once in
+`UIBackgroundModes`. Check the selection with `exact module inspect ios`.
+Adding the mode requires a new binary. For the App Store, use
+`ios-archive` to import an externally signed archive.
+The built-in [`audio` element](BUILTINS.md) plays only in the foreground
+and cannot be used with this setting.
+
+The module owns the player and audio session. For playback, set the
+[`AVAudioSession` category to `.playback`](https://developer.apple.com/documentation/avfaudio/avaudiosession/category-swift.struct/playback),
+activate the session when playback starts and handle interruptions.
+The mode doesn't schedule an alarm or launch the app. Verify playback
+through screen lock on a physical iPhone. The simulator can keep playing
+even without the mode.
 
 ### Record a route on iOS
 

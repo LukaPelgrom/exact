@@ -375,3 +375,103 @@ fn an_item_with_a_new_inset_moves_though_another_is_laid_out() {
         }
     }
 }
+
+/// A relative inset moves a box and not the baseline of its list. In Chromium, beside a box of
+/// 40, the list stands at 27 by its first baseline, and by its last at 171 of the row's 200.
+#[test]
+fn a_moved_line_at_either_end_of_a_long_block_leaves_its_baseline() {
+    let line = |inset| {
+        let s = BoxStyle {
+            position: Position::Relative,
+            inset,
+            ..flex(FlexDirection::Row)
+        };
+        node(s, vec![node(sized(px(10.), px(12.)), vec![])])
+    };
+    let auto = LengthValue::Auto;
+    let up = [auto, auto, px(3.), auto];
+    let share = [LengthValue::Percent(0.1), auto, auto, auto];
+    for (align, at) in [(AlignItems::Baseline, 1), (AlignItems::LastBaseline, 14)] {
+        for inset in [[px(2.), auto, auto, auto], up, share] {
+            let row = BoxStyle {
+                align_items: align,
+                size: [auto, px(200.)],
+                ..flex(FlexDirection::Row)
+            };
+            let empty = || node(sized(auto, px(1.)), vec![]);
+            let mut items: Vec<_> = (0..17).map(|_| empty()).collect();
+            items.insert(at, line(inset));
+            let list = node(sized(px(100.), auto), items);
+            let beside = node(sized(px(5.), px(40.)), vec![]);
+            let grown = sized(auto, px(4.));
+            assert_fresh(
+                node(row, vec![list, beside]),
+                &[Edit::Style(12, grown.clone()), Edit::Style(13, grown)],
+            );
+        }
+    }
+}
+
+/// An item that moves takes its own width and margins to its new place.
+#[test]
+fn an_item_that_moves_in_a_long_column_keeps_its_own_size() {
+    let content = || vec![node(sized(LengthValue::Auto, px(10.)), vec![])];
+    let mut wide = style(Display::Block);
+    wide.margin[2] = px(4.);
+    for height in [LengthValue::Auto, px(900.)] {
+        let list = BoxStyle {
+            size: [LengthValue::Auto, height],
+            ..flex(FlexDirection::Column)
+        };
+        let mut children = vec![
+            node(wide.clone(), content()),
+            node(sized(px(40.), LengthValue::Auto), content()),
+        ];
+        children.extend((0..16).map(|_| node(style(Display::Block), content())));
+        let root = node(style(Display::Block), vec![node(list, children)]);
+        assert_fresh(root, &[Edit::Move(4, 1, 0), Edit::Move(2, 1, 2)]);
+    }
+}
+
+/// The last item of the list takes the place of a positioned one that moves into another item.
+#[test]
+fn a_positioned_box_that_moves_into_an_item_is_still_laid_out() {
+    let list = BoxStyle {
+        position: Position::Relative,
+        ..style(Display::Block)
+    };
+    let positioned = BoxStyle {
+        position: Position::Absolute,
+        ..style(Display::Block)
+    };
+    let mut children: Vec<_> = (0..15)
+        .map(|_| node(style(Display::Block), vec![]))
+        .collect();
+    children.insert(7, node(positioned, vec![]));
+    children[15] = node(sized(LengthValue::Auto, px(16.)), vec![]);
+    let root = node(flex(FlexDirection::Column), vec![node(list, children)]);
+    let added = Edit::Add(1, sized(LengthValue::Auto, px(16.)));
+    let edits = [Edit::Move(9, 4, 0), added];
+    assert_fresh(root, &edits);
+}
+
+/// Content that overflows an item shows below the list once the last item leaves it.
+#[test]
+fn an_item_overflows_a_long_list_that_ends_earlier_after_an_edit() {
+    let line = |words| text(style(Display::Block), words);
+    let mut children: Vec<_> = (0..16)
+        .map(|_| node(style(Display::Block), vec![line(1)]))
+        .collect();
+    children.push(node(sized(LengthValue::Auto, px(0.)), vec![line(1)]));
+    children.push(line(1));
+    let root = node(
+        flex(FlexDirection::Column),
+        vec![node(style(Display::Block), children)],
+    );
+    let edits = [
+        Edit::Text(3, 9),
+        Edit::Style(4, sized(px(320.), LengthValue::Auto)),
+        Edit::Move(36, 0, 1),
+    ];
+    assert_fresh(root, &edits);
+}

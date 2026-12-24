@@ -519,6 +519,18 @@ fn only_a_written_stretch_stretches_an_image_in_a_grid() {
     assert_eq!(image(&[stretch]), in_px(0, 0, 600, 60));
 }
 
+/// A row caps an image's automatic minimum at its maximum width. The maximum does not first
+/// go through the ratio to a height and back, which rounds 96 px to 95.94.
+#[test]
+fn an_image_in_a_row_is_as_wide_as_its_maximum() {
+    let style = [
+        (StylePropId::MAX_WIDTH, px(96)),
+        (StylePropId::FLEX_BASIS, px(0)),
+    ];
+    let image = only_child(&[FLEX], LayoutKind::Image, &style, Some((100., 10.)));
+    assert_eq!(image.width, 96 * 64);
+}
+
 const COLUMN: (StylePropId, StyleValue) = (
     StylePropId::FLEX_DIRECTION,
     StyleValue::FlexDirection(FlexDirection::Column),

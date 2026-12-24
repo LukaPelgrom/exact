@@ -661,7 +661,7 @@ fn an_intrinsic_keyword_edited_in_place_updates_admission_and_undoing_restores_i
     check(&mut job, &read);
     assert_eq!(
         job.write(move |tree| {
-            tree.insert_local(Some(group), keyword, &mut Vec::new());
+            tree.insert(Some(group), keyword);
         }),
         WriteDisposition::Applied
     );
