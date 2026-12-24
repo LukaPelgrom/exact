@@ -1549,6 +1549,7 @@ grow = [
   [39, "A virtualized UIKit list can release offscreen rows as a fling slows while keeping its full buffer for fast movement and avoiding repeated reports for unchanged rows."],
   [10, "A named image keeps its hint when the image companion supplies its artwork, and a container releases its old accessibility children when a native view takes over."],
   [5, "Browser tests can compare a visible region before and after an interaction at a fixed scale, and native development hosts direct authors to the browser for pixel checks."],
+  [246, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
@@ -2433,6 +2434,7 @@ grow = [
   [245, "Routed editors can switch Cancel to a discard prompt while Back, Escape and interactive dismissal follow the same live button and dialog."],
   [6, "A named image keeps its hint when the image companion supplies its artwork, and a container releases its old accessibility children when a native view takes over."],
   [2, "A web app can shrink a departing composer independently on each axis while preserving its contents and native hosts with one scale track reject the first unequal stop."],
+  [35, "iOS apps can keep a live heading beside Back and show accessible menu sections with symbols and subtitles while macOS omits the UIKit presenter."],
 ]
 
 [[piece]]
